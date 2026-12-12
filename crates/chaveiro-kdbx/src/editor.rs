@@ -1,0 +1,1149 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Changing a KDBX 4 database and keeping everything in it that was not changed.
+//!
+//! An [`Editor`] holds the document as a tree ([`crate::tree`]) beside the header settings
+//! and the attachment pool. A [`Change`] edits that tree the way KeePassXC does:
+//!
+//! - an edit pushes the old state of the entry to its history, honouring the database's
+//!   `HistoryMaxItems` and `HistoryMaxSize`, and sets the modification and access times;
+//! - removing an entry moves it to the recycle bin when the database has one enabled
+//!   (creating the group when it names none), and otherwise deletes it and records a
+//!   deleted object, so that a client that merges does not bring it back;
+//! - restoring moves an entry from the recycle bin to the group it came from when the file
+//!   records one (KDBX 4.1 `PreviousParentGroup`), and to the root group otherwise.
+//!
+//! Nothing here reads the clock or a random source: the caller passes the time and a spare
+//! identifier in a [`Context`], and the seeds of a save in [`Seeds`].
+//!
+//! # A file that changed meanwhile
+//!
+//! [`Editor::apply_over`] applies a change to a database another client saved after the one
+//! the change was made on, which is the three-way case of a shared file. The change is
+//! replayed on the newer database, so everything the other client did to other entries
+//! stays. It is refused, and nothing is applied, when it would overwrite what the other
+//! client did to the same entry: another client's edit of a field this change sets or
+//! removes, the entry gone or deleted, or edited when this change removes it. That is
+//! narrower than KeePassXC's rule (the newest modification time wins as a whole) because a
+//! refusal costs the user a retry, and a silent overwrite costs a password.
+
+use std::collections::{BTreeSet, HashMap};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+use crate::crypto::{InnerStream, InnerStreamKind};
+use crate::database::decrypt_file;
+use crate::document::decode_base64;
+use crate::error::KdbxError;
+use crate::header::{Cipher, Compression, Header, Version};
+use crate::key::TransformedKey;
+use crate::limits::ParseLimits;
+use crate::model::{SecretBytes, Uuid};
+use crate::time::format_binary;
+use crate::tree::{Element, Node, parse_tree};
+use crate::variant::VariantDictionary;
+
+/// KeePass's defaults for the history of an entry.
+const DEFAULT_HISTORY_MAX_ITEMS: i64 = 10;
+const DEFAULT_HISTORY_MAX_SIZE: i64 = 6 * 1024 * 1024;
+
+/// What a change needs from outside the crate: the time, and an identifier no group or
+/// entry has, for the recycle bin a trash may have to create.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Context {
+    /// Seconds since the Unix epoch.
+    pub now: i64,
+    /// A random identifier for a group this change may create.
+    pub spare_uuid: Uuid,
+}
+
+/// A string of an entry to set.
+#[derive(Clone)]
+pub struct NewField {
+    /// The string's name: `Title`, `UserName`, `Password`, `URL`, `Notes` or a custom one.
+    pub key: String,
+    /// The value. Wiped when dropped.
+    pub value: Zeroizing<String>,
+    /// Whether the file protects the value. `None` keeps what an existing string has, and
+    /// gives a new one the database's setting for that standard string, or none for a
+    /// custom one.
+    pub protected: Option<bool>,
+}
+
+impl NewField {
+    /// A string that keeps (or takes the default of) its protection.
+    #[must_use]
+    pub fn new(key: impl Into<String>, value: impl Into<String>) -> Self {
+        Self { key: key.into(), value: Zeroizing::new(value.into()), protected: None }
+    }
+
+    /// The same string, protected or not.
+    #[must_use]
+    pub fn protected(mut self, protected: bool) -> Self {
+        self.protected = Some(protected);
+        self
+    }
+}
+
+impl std::fmt::Debug for NewField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewField")
+            .field("key", &self.key)
+            .field("protected", &self.protected)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A file to attach to an entry.
+#[derive(Clone)]
+pub struct NewAttachment {
+    /// The name the entry lists it under.
+    pub name: String,
+    /// The content. Wiped when dropped.
+    pub data: Zeroizing<Vec<u8>>,
+}
+
+impl std::fmt::Debug for NewAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewAttachment")
+            .field("name", &self.name)
+            .field("bytes", &self.data.len())
+            .finish()
+    }
+}
+
+/// An entry to add.
+#[derive(Debug, Clone)]
+pub struct NewEntry {
+    /// The entry's identifier, drawn by the caller.
+    pub uuid: Uuid,
+    /// The group to add it to; `None` for the root group.
+    pub group: Option<Uuid>,
+    /// Its strings, in order. Missing standard ones are not added.
+    pub fields: Vec<NewField>,
+    /// Its tags.
+    pub tags: Vec<String>,
+    /// Its attachments.
+    pub attachments: Vec<NewAttachment>,
+}
+
+/// What an edit sets and removes, by name. Everything else the entry holds stays as it is.
+#[derive(Debug, Clone, Default)]
+pub struct EntryEdit {
+    /// Strings to set: replaced in place when the entry has one of that name, added after
+    /// the others when not.
+    pub set_fields: Vec<NewField>,
+    /// Names of strings to remove.
+    pub remove_fields: Vec<String>,
+    /// Attachments to set, by name.
+    pub set_attachments: Vec<NewAttachment>,
+    /// Names of attachments to remove.
+    pub remove_attachments: Vec<String>,
+    /// The tags to hold, when they change.
+    pub tags: Option<Vec<String>>,
+}
+
+/// A change to a database.
+#[derive(Debug, Clone)]
+pub enum Change {
+    /// Adds an entry.
+    Add(NewEntry),
+    /// Changes entry `uuid`.
+    Edit {
+        /// The entry.
+        uuid: Uuid,
+        /// What to set and remove.
+        edit: EntryEdit,
+    },
+    /// Moves entry `uuid` to the recycle bin, or deletes it when the database has none.
+    Remove {
+        /// The entry.
+        uuid: Uuid,
+    },
+    /// Moves entry `uuid` out of the recycle bin.
+    Restore {
+        /// The entry.
+        uuid: Uuid,
+    },
+}
+
+/// What a change did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Applied {
+    /// The document changed; it is to be saved.
+    Changed,
+    /// The change set what already was: nothing changed and nothing is to be saved.
+    Unchanged,
+}
+
+/// Why a change was not applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditError {
+    /// The entry or group the change names is not in the database.
+    NotFound(String),
+    /// Another client changed what this change would overwrite.
+    Conflict(String),
+    /// The change itself cannot be made: an entry that already exists, a trash of what is in
+    /// the bin.
+    Invalid(String),
+}
+
+impl std::fmt::Display for EditError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::NotFound(reason) | Self::Conflict(reason) | Self::Invalid(reason)) = self;
+        f.write_str(reason)
+    }
+}
+
+impl std::error::Error for EditError {}
+
+/// An attachment of the pool, as the inner header holds it.
+#[derive(Clone)]
+pub(crate) struct PoolBinary {
+    pub(crate) flags: u8,
+    pub(crate) data: SecretBytes,
+}
+
+/// A KDBX 4 database that can be changed and saved.
+///
+/// Holds the whole document, secrets decrypted, until it is dropped, and wipes them then.
+/// `Debug` prints sizes only.
+#[derive(Clone)]
+pub struct Editor {
+    pub(crate) version: Version,
+    pub(crate) cipher: Cipher,
+    pub(crate) compression: Compression,
+    pub(crate) kdf_dictionary: VariantDictionary,
+    pub(crate) extra_header_fields: Vec<(u8, Vec<u8>)>,
+    pub(crate) inner_stream: InnerStreamKind,
+    pub(crate) inner_key_length: usize,
+    pub(crate) pool: Vec<PoolBinary>,
+    /// The `KeePassFile` element.
+    pub(crate) root: Element,
+}
+
+impl std::fmt::Debug for Editor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Editor")
+            .field("version", &self.version)
+            .field("attachments", &self.pool.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The content of an entry that a change can touch, for comparing two copies of it.
+#[derive(PartialEq, Eq)]
+struct EntryContent {
+    /// Key, value and protection of each string.
+    strings: Vec<(String, Zeroizing<String>, bool)>,
+    /// Name and SHA-256 of each attachment.
+    attachments: Vec<(String, [u8; 32])>,
+    tags: String,
+}
+
+impl EntryContent {
+    fn string(&self, key: &str) -> Option<(&str, bool)> {
+        self.strings
+            .iter()
+            .find(|(name, _, _)| name == key)
+            .map(|(_, value, protected)| (value.as_str(), *protected))
+    }
+
+    fn attachment(&self, name: &str) -> Option<&[u8; 32]> {
+        self.attachments.iter().find(|(held, _)| held == name).map(|(_, digest)| digest)
+    }
+}
+
+impl Editor {
+    /// Reads `bytes`, opened with `header` and `key`, for editing.
+    ///
+    /// # Errors
+    /// [`KdbxError::Unsupported`] for a KDBX 3 file, which is read and never rewritten here,
+    /// and for an attachment stored inside an entry instead of the pool; the errors of
+    /// [`crate::Database::open`] otherwise.
+    pub fn open(
+        bytes: &[u8],
+        header: &Header,
+        key: &TransformedKey,
+        limits: &ParseLimits,
+    ) -> Result<Self, KdbxError> {
+        let (Some(dictionary), true) = (&header.kdf_dictionary, header.is_v4()) else {
+            return Err(KdbxError::unsupported(
+                "file format to change",
+                "KDBX 4",
+                format!(
+                    "KDBX {}; open and save it with KeePassXC or KeePass 2 to upgrade it",
+                    header.version()
+                ),
+            ));
+        };
+        let limits = limits.clamped();
+        let decrypted = decrypt_file(bytes, header, key, &limits)?;
+        let inner_stream = InnerStreamKind::from_id(decrypted.stream_id)?;
+        let mut stream = InnerStream::new(inner_stream, &decrypted.stream_key)?;
+        let root = parse_tree(
+            decrypted.xml()?,
+            &mut stream,
+            limits.max_xml_depth,
+            limits.max_xml_elements,
+        )?;
+        if root.name != "KeePassFile" || root.child("Root").and_then(|r| r.child("Group")).is_none()
+        {
+            return Err(KdbxError::corrupt(
+                "XML root",
+                "KeePassFile with a Root group",
+                root.name.chars().take(32).collect::<String>(),
+            ));
+        }
+        let pool: Vec<PoolBinary> = decrypted
+            .binaries
+            .iter()
+            .zip(&decrypted.binary_flags)
+            .map(|(data, flags)| PoolBinary { flags: *flags, data: data.clone() })
+            .collect();
+        let editor = Self {
+            version: header.version(),
+            cipher: header.cipher(),
+            compression: header.compression(),
+            kdf_dictionary: dictionary.clone(),
+            extra_header_fields: header.extra_fields.clone(),
+            inner_stream,
+            inner_key_length: decrypted.stream_key.len(),
+            pool,
+            root,
+        };
+        editor.check_references()?;
+        Ok(editor)
+    }
+
+    /// The format version of the file this was read from, which a save keeps.
+    #[must_use]
+    pub fn version(&self) -> Version {
+        self.version
+    }
+
+    /// Every attachment reference must name a binary of the pool: a save renumbers them.
+    fn check_references(&self) -> Result<(), KdbxError> {
+        for reference in crate::tree::attachment_references(&self.root) {
+            let known = reference.parse::<usize>().is_ok_and(|index| index < self.pool.len());
+            if !known {
+                return Err(KdbxError::corrupt(
+                    "attachment reference",
+                    format!("an index below {}", self.pool.len()),
+                    reference.chars().take(16).collect::<String>(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    // ----- navigation -----
+
+    fn root_group(&self) -> Option<&Element> {
+        self.root.child("Root").and_then(|root| root.child("Group"))
+    }
+
+    fn root_group_mut(&mut self) -> Option<&mut Element> {
+        self.root.child_mut("Root").and_then(|root| root.child_mut("Group"))
+    }
+
+    fn meta_text(&self, name: &str) -> Option<String> {
+        self.root.child("Meta").and_then(|meta| meta.child_text(name))
+    }
+
+    fn meta_number(&self, name: &str, default: i64) -> i64 {
+        self.meta_text(name).and_then(|text| text.trim().parse().ok()).unwrap_or(default)
+    }
+
+    fn recycle_bin_enabled(&self) -> bool {
+        self.meta_text("RecycleBinEnabled")
+            .is_none_or(|text| text.trim().eq_ignore_ascii_case("true"))
+    }
+
+    /// Whether the database protects the standard string `key` (Meta `MemoryProtection`).
+    fn default_protection(&self, key: &str) -> bool {
+        let element = match key {
+            "Title" => "ProtectTitle",
+            "UserName" => "ProtectUserName",
+            "Password" => "ProtectPassword",
+            "URL" => "ProtectURL",
+            "Notes" => "ProtectNotes",
+            _ => return false,
+        };
+        let configured = self
+            .root
+            .child("Meta")
+            .and_then(|meta| meta.child("MemoryProtection"))
+            .and_then(|protection| protection.child_text(element))
+            .map(|text| text.trim().eq_ignore_ascii_case("true"));
+        configured.unwrap_or(key == "Password")
+    }
+
+    /// The path, as child indexes from the root group, of entry `uuid` outside any history.
+    fn entry_path(&self, uuid: Uuid) -> Option<Vec<usize>> {
+        fn walk(group: &Element, uuid: Uuid, path: &mut Vec<usize>) -> bool {
+            for (index, node) in group.children.iter().enumerate() {
+                let Node::Element(child) = node else { continue };
+                path.push(index);
+                let found = match child.name.as_str() {
+                    "Entry" => element_uuid(child) == Some(uuid),
+                    "Group" => walk(child, uuid, path),
+                    _ => false,
+                };
+                if found {
+                    return true;
+                }
+                path.pop();
+            }
+            false
+        }
+        let mut path = Vec::new();
+        walk(self.root_group()?, uuid, &mut path).then_some(path)
+    }
+
+    /// The path of group `uuid`; empty for the root group.
+    fn group_path(&self, uuid: Uuid) -> Option<Vec<usize>> {
+        fn walk(group: &Element, uuid: Uuid, path: &mut Vec<usize>) -> bool {
+            for (index, node) in group.children.iter().enumerate() {
+                let Node::Element(child) = node else { continue };
+                if child.name != "Group" {
+                    continue;
+                }
+                path.push(index);
+                if element_uuid(child) == Some(uuid) || walk(child, uuid, path) {
+                    return true;
+                }
+                path.pop();
+            }
+            false
+        }
+        let root = self.root_group()?;
+        if element_uuid(root) == Some(uuid) {
+            return Some(Vec::new());
+        }
+        let mut path = Vec::new();
+        walk(root, uuid, &mut path).then_some(path)
+    }
+
+    fn element_at(&self, path: &[usize]) -> Option<&Element> {
+        let mut current = self.root_group()?;
+        for index in path {
+            current = match current.children.get(*index)? {
+                Node::Element(child) => child,
+                Node::Text(_) => return None,
+            };
+        }
+        Some(current)
+    }
+
+    fn element_at_mut(&mut self, path: &[usize]) -> Option<&mut Element> {
+        let mut current = self.root_group_mut()?;
+        for index in path {
+            current = match current.children.get_mut(*index)? {
+                Node::Element(child) => child,
+                Node::Text(_) => return None,
+            };
+        }
+        Some(current)
+    }
+
+    /// The identifier of the recycle bin group, when the file names one that exists.
+    fn recycle_bin(&self) -> Option<Uuid> {
+        let uuid = parse_uuid_text(&self.meta_text("RecycleBinUUID")?)?;
+        (!uuid.is_nil() && self.group_path(uuid).is_some()).then_some(uuid)
+    }
+
+    /// Whether the entry or group at `path` is the bin or lies under it.
+    fn path_is_in_bin(&self, path: &[usize], bin: Uuid) -> bool {
+        (0..=path.len()).any(|depth| {
+            path.get(..depth).and_then(|prefix| self.element_at(prefix)).is_some_and(|element| {
+                element.name == "Group" && element_uuid(element) == Some(bin)
+            })
+        })
+    }
+
+    fn entry(&self, uuid: Uuid) -> Option<&Element> {
+        self.entry_path(uuid).and_then(|path| self.element_at(&path))
+    }
+
+    fn pool_digest(&self, reference: &str) -> [u8; 32] {
+        let data = reference.parse::<usize>().ok().and_then(|index| self.pool.get(index));
+        Sha256::digest(data.map_or(&[][..], |binary| binary.data.expose())).into()
+    }
+
+    fn content_of(&self, entry: &Element) -> EntryContent {
+        let mut strings = Vec::new();
+        let mut attachments = Vec::new();
+        for child in entry.elements() {
+            match child.name.as_str() {
+                "String" => {
+                    let value = child.child("Value");
+                    strings.push((
+                        child.child_text("Key").unwrap_or_default(),
+                        Zeroizing::new(value.map(Element::text).unwrap_or_default()),
+                        value.is_some_and(|value| value.flag("Protected")),
+                    ));
+                }
+                "Binary" => {
+                    let reference =
+                        child.child("Value").and_then(|value| value.attribute("Ref")).unwrap_or("");
+                    attachments.push((
+                        child.child_text("Key").unwrap_or_default(),
+                        self.pool_digest(reference),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        EntryContent { strings, attachments, tags: entry.child_text("Tags").unwrap_or_default() }
+    }
+
+    fn describe(entry: &Element, uuid: Uuid) -> String {
+        let title = entry
+            .elements()
+            .filter(|child| child.name == "String")
+            .find(|child| child.child_text("Key").as_deref() == Some("Title"))
+            .and_then(|child| child.child_text("Value"))
+            .unwrap_or_default();
+        format!("{title:?} ({uuid})")
+    }
+
+    // ----- changes -----
+
+    /// Applies `change`.
+    ///
+    /// # Errors
+    /// [`EditError::NotFound`] for an entry or group that is not there,
+    /// [`EditError::Invalid`] for a change that cannot be made. Nothing is changed then.
+    pub fn apply(&mut self, change: &Change, context: &Context) -> Result<Applied, EditError> {
+        match change {
+            Change::Add(entry) => self.add_entry(entry, context),
+            Change::Edit { uuid, edit } => self.edit_entry(*uuid, edit, context),
+            Change::Remove { uuid } => self.remove_entry(*uuid, context),
+            Change::Restore { uuid } => self.restore_entry(*uuid, context),
+        }
+    }
+
+    /// Applies `change`, made on `base`, to this database, which another client saved after
+    /// `base`. See the module documentation for the rule.
+    ///
+    /// # Errors
+    /// [`EditError::Conflict`] when the other client changed what the change would
+    /// overwrite; the errors of [`Editor::apply`] otherwise. Nothing is changed then.
+    pub fn apply_over(
+        &mut self,
+        base: &Editor,
+        change: &Change,
+        context: &Context,
+    ) -> Result<Applied, EditError> {
+        match change {
+            Change::Add(_) => {}
+            Change::Edit { uuid, edit } => self.check_edit_against(base, *uuid, edit)?,
+            Change::Remove { uuid } => self.check_remove_against(base, *uuid)?,
+            Change::Restore { uuid } => {
+                let Some(path) = self.entry_path(*uuid) else {
+                    return Err(EditError::Conflict(format!(
+                        "(entry {uuid}): expected it in the recycle bin of the file as it is now \
+                         | received: no such entry; another program removed it from the file \
+                         after it was read"
+                    )));
+                };
+                if !self.recycle_bin().is_some_and(|bin| self.path_is_in_bin(&path, bin)) {
+                    return Err(EditError::Conflict(format!(
+                        "(entry {uuid}): expected it in the recycle bin of the file as it is now \
+                         | received: an entry outside it; another program restored it after the \
+                         file was read"
+                    )));
+                }
+            }
+        }
+        self.apply(change, context)
+    }
+
+    fn check_edit_against(
+        &self,
+        base: &Editor,
+        uuid: Uuid,
+        edit: &EntryEdit,
+    ) -> Result<(), EditError> {
+        let (Some(read), Some(now)) = (base.entry(uuid), self.entry(uuid)) else {
+            return Err(EditError::Conflict(format!(
+                "(entry {uuid}): expected it in the file as it is now | received: no such \
+                 entry; another program deleted it after the file was read"
+            )));
+        };
+        let (was, is) = (base.content_of(read), self.content_of(now));
+        let mut changed_elsewhere: BTreeSet<String> = BTreeSet::new();
+        // A field the other client changed is only in the way when it does not already hold
+        // what this edit wants it to hold.
+        for field in &edit.set_fields {
+            let key = field.key.as_str();
+            let wanted = is.string(key).is_some_and(|(value, _)| value == field.value.as_str());
+            if was.string(key) != is.string(key) && !wanted {
+                changed_elsewhere.insert(key.to_owned());
+            }
+        }
+        for key in &edit.remove_fields {
+            if was.string(key) != is.string(key) && is.string(key).is_some() {
+                changed_elsewhere.insert(key.clone());
+            }
+        }
+        for attachment in &edit.set_attachments {
+            let wanted: [u8; 32] = Sha256::digest(&*attachment.data).into();
+            let name = attachment.name.as_str();
+            if was.attachment(name) != is.attachment(name) && is.attachment(name) != Some(&wanted) {
+                changed_elsewhere.insert(format!("attachment {name}"));
+            }
+        }
+        for name in &edit.remove_attachments {
+            if was.attachment(name) != is.attachment(name) && is.attachment(name).is_some() {
+                changed_elsewhere.insert(format!("attachment {name}"));
+            }
+        }
+        if let Some(tags) = &edit.tags
+            && was.tags != is.tags
+            && is.tags != tags.join(";")
+        {
+            changed_elsewhere.insert("tags".to_owned());
+        }
+        if changed_elsewhere.is_empty() {
+            return Ok(());
+        }
+        Err(EditError::Conflict(format!(
+            "(entry {}): expected the fields this edit changes to be as they were when the file \
+             was read | received: {} changed in the file since; read it again and repeat the \
+             edit",
+            Self::describe(now, uuid),
+            changed_elsewhere.into_iter().collect::<Vec<_>>().join(", ")
+        )))
+    }
+
+    fn check_remove_against(&self, base: &Editor, uuid: Uuid) -> Result<(), EditError> {
+        let (Some(read), Some(now)) = (base.entry(uuid), self.entry(uuid)) else {
+            return Err(EditError::Conflict(format!(
+                "(entry {uuid}): expected it in the file as it is now | received: no such \
+                 entry; another program deleted it after the file was read"
+            )));
+        };
+        if base.content_of(read) != self.content_of(now) {
+            return Err(EditError::Conflict(format!(
+                "(entry {}): expected it as it was when the file was read | received: an entry \
+                 another program edited since; check it, then remove it",
+                Self::describe(now, uuid)
+            )));
+        }
+        Ok(())
+    }
+
+    fn add_entry(&mut self, new: &NewEntry, context: &Context) -> Result<Applied, EditError> {
+        if self.entry(new.uuid).is_some() {
+            return Err(EditError::Invalid(format!(
+                "(entry {}): expected a new identifier | received: one the database has",
+                new.uuid
+            )));
+        }
+        let group_path = match new.group {
+            Some(group) => self.group_path(group).ok_or_else(|| {
+                EditError::NotFound(format!(
+                    "(group {group}): expected a group of the database | received: none"
+                ))
+            })?,
+            None => Vec::new(),
+        };
+        if let Some(bin) = self.recycle_bin()
+            && self.path_is_in_bin(&group_path, bin)
+        {
+            return Err(EditError::Invalid(
+                "(new entry): expected a group outside the recycle bin | received: the bin or a \
+                 group in it"
+                    .to_owned(),
+            ));
+        }
+        let mut entry = Element::new("Entry");
+        entry.push(Element::leaf("UUID", &uuid_text(new.uuid)));
+        entry.push(Element::leaf("IconID", "0"));
+        entry.push(Element::leaf("ForegroundColor", ""));
+        entry.push(Element::leaf("BackgroundColor", ""));
+        entry.push(Element::leaf("OverrideURL", ""));
+        entry.push(Element::leaf("Tags", &new.tags.join(";")));
+        entry.push(times_element(context.now));
+        for field in &new.fields {
+            let protected = field.protected.unwrap_or_else(|| self.default_protection(&field.key));
+            entry.push(string_element(&field.key, &field.value, protected));
+        }
+        for attachment in &new.attachments {
+            let index = self.add_to_pool(attachment);
+            entry.push(binary_element(&attachment.name, index));
+        }
+        let mut auto_type = Element::new("AutoType");
+        auto_type.push(Element::leaf("Enabled", "True"));
+        auto_type.push(Element::leaf("DataTransferObfuscation", "0"));
+        auto_type.push(Element::leaf("DefaultSequence", ""));
+        entry.push(auto_type);
+        let group = self.element_at_mut(&group_path).ok_or_else(|| {
+            EditError::NotFound("(group): expected the group just found | received: none".into())
+        })?;
+        insert_before_subgroups(group, entry);
+        Ok(Applied::Changed)
+    }
+
+    fn add_to_pool(&mut self, attachment: &NewAttachment) -> usize {
+        self.pool.push(PoolBinary {
+            // Protected in memory, as KeePass writes attachments.
+            flags: 1,
+            data: SecretBytes::new(attachment.data.clone()),
+        });
+        self.pool.len() - 1
+    }
+
+    fn edit_entry(
+        &mut self,
+        uuid: Uuid,
+        edit: &EntryEdit,
+        context: &Context,
+    ) -> Result<Applied, EditError> {
+        let path = self.entry_path(uuid).ok_or_else(|| not_found_entry(uuid))?;
+        let before = self.element_at(&path).cloned().ok_or_else(|| not_found_entry(uuid))?;
+        let content_before = self.content_of(&before);
+        // The protection of each new string is decided before the entry is borrowed.
+        let protections: Vec<bool> = edit
+            .set_fields
+            .iter()
+            .map(|field| field.protected.unwrap_or_else(|| self.default_protection(&field.key)))
+            .collect();
+        let pool_start = self.pool.len();
+        let new_indexes: Vec<usize> =
+            edit.set_attachments.iter().map(|attachment| self.add_to_pool(attachment)).collect();
+
+        let mut entry = before.clone();
+        for ((field, new_protection), _) in edit.set_fields.iter().zip(&protections).zip(0..) {
+            set_string(&mut entry, field, *new_protection);
+        }
+        for key in &edit.remove_fields {
+            remove_string(&mut entry, key);
+        }
+        for (attachment, index) in edit.set_attachments.iter().zip(&new_indexes) {
+            set_binary(&mut entry, &attachment.name, *index);
+        }
+        for name in &edit.remove_attachments {
+            remove_binary(&mut entry, name);
+        }
+        if let Some(tags) = &edit.tags {
+            entry.set_child_text("Tags", &tags.join(";"));
+        }
+        if self.content_of(&entry) == content_before {
+            // Nothing the entry holds differs: no history item, no new time.
+            self.pool.truncate(pool_start);
+            return Ok(Applied::Unchanged);
+        }
+        // The state before the edit, without its own history, goes to the history.
+        let mut old = before;
+        old.remove_children("History");
+        let mut history =
+            entry.child("History").cloned().unwrap_or_else(|| Element::new("History"));
+        history.push(old);
+        self.trim_history(&mut history);
+        entry.remove_children("History");
+        entry.push(history);
+        touch_modified(&mut entry, context.now);
+        let slot = self.element_at_mut(&path).ok_or_else(|| not_found_entry(uuid))?;
+        *slot = entry;
+        Ok(Applied::Changed)
+    }
+
+    /// Drops the oldest history items past `HistoryMaxItems`, then past `HistoryMaxSize`.
+    /// A negative setting means no limit.
+    fn trim_history(&self, history: &mut Element) {
+        let max_items = self.meta_number("HistoryMaxItems", DEFAULT_HISTORY_MAX_ITEMS);
+        let max_size = self.meta_number("HistoryMaxSize", DEFAULT_HISTORY_MAX_SIZE);
+        let mut kept: Vec<Node> = std::mem::take(&mut history.children);
+        if let Ok(limit) = usize::try_from(max_items) {
+            let excess = kept.len().saturating_sub(limit);
+            kept.drain(..excess);
+        }
+        if let Ok(limit) = usize::try_from(max_size) {
+            let sizes: Vec<usize> = kept
+                .iter()
+                .map(|node| match node {
+                    Node::Element(item) => self.entry_size(item),
+                    Node::Text(_) => 0,
+                })
+                .collect();
+            let mut total: usize = sizes.iter().sum();
+            let mut drop_count = 0;
+            for size in &sizes {
+                if total <= limit {
+                    break;
+                }
+                total -= size;
+                drop_count += 1;
+            }
+            kept.drain(..drop_count);
+        }
+        history.children = kept;
+    }
+
+    /// What a history item counts as for `HistoryMaxSize`: its strings and attachments.
+    fn entry_size(&self, entry: &Element) -> usize {
+        let content = self.content_of(entry);
+        let strings: usize =
+            content.strings.iter().map(|(key, value, _)| key.len() + value.len()).sum();
+        let attachments: usize = entry
+            .elements()
+            .filter(|child| child.name == "Binary")
+            .map(|child| {
+                let reference =
+                    child.child("Value").and_then(|value| value.attribute("Ref")).unwrap_or("");
+                reference
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|index| self.pool.get(index))
+                    .map_or(0, |binary| binary.data.len())
+            })
+            .sum();
+        strings + attachments
+    }
+
+    fn remove_entry(&mut self, uuid: Uuid, context: &Context) -> Result<Applied, EditError> {
+        let path = self.entry_path(uuid).ok_or_else(|| not_found_entry(uuid))?;
+        let Some((&index, parent_path)) = path.split_last() else {
+            return Err(not_found_entry(uuid));
+        };
+        if self.recycle_bin().is_some_and(|bin| self.path_is_in_bin(&path, bin)) {
+            return Err(EditError::Invalid(format!(
+                "(entry {uuid}): expected an entry outside the recycle bin | received: one in it"
+            )));
+        }
+        if !self.recycle_bin_enabled() {
+            let parent = self.element_at_mut(parent_path).ok_or_else(|| not_found_entry(uuid))?;
+            parent.children.remove(index);
+            self.record_deletion(uuid, context.now);
+            return Ok(Applied::Changed);
+        }
+        let parent_uuid = self.element_at(parent_path).and_then(element_uuid);
+        let bin = self.ensure_recycle_bin(context);
+        let parent = self.element_at_mut(parent_path).ok_or_else(|| not_found_entry(uuid))?;
+        let Node::Element(mut entry) = parent.children.remove(index) else {
+            return Err(not_found_entry(uuid));
+        };
+        touch_location(&mut entry, context.now);
+        // KDBX 4.1 remembers where the entry was, for a restore.
+        if self.version.minor >= 1
+            && let Some(parent_uuid) = parent_uuid
+        {
+            entry.set_child_text("PreviousParentGroup", &uuid_text(parent_uuid));
+        }
+        let bin_path = self.group_path(bin).ok_or_else(|| {
+            EditError::NotFound(
+                "(recycle bin): expected the group just made | received: none".into(),
+            )
+        })?;
+        let group = self.element_at_mut(&bin_path).ok_or_else(|| not_found_entry(uuid))?;
+        insert_before_subgroups(group, entry);
+        Ok(Applied::Changed)
+    }
+
+    /// The recycle bin group, made under the root group and named in `Meta` when the file
+    /// has none.
+    fn ensure_recycle_bin(&mut self, context: &Context) -> Uuid {
+        if let Some(bin) = self.recycle_bin() {
+            return bin;
+        }
+        let bin = context.spare_uuid;
+        let mut group = Element::new("Group");
+        group.push(Element::leaf("UUID", &uuid_text(bin)));
+        group.push(Element::leaf("Name", "Recycle Bin"));
+        group.push(Element::leaf("Notes", ""));
+        group.push(Element::leaf("IconID", "43"));
+        group.push(times_element(context.now));
+        group.push(Element::leaf("IsExpanded", "True"));
+        group.push(Element::leaf("DefaultAutoTypeSequence", ""));
+        group.push(Element::leaf("EnableAutoType", "null"));
+        group.push(Element::leaf("EnableSearching", "false"));
+        group.push(Element::leaf("LastTopVisibleEntry", &uuid_text(Uuid::default())));
+        if let Some(root) = self.root_group_mut() {
+            root.push(group);
+        }
+        if let Some(meta) = self.root.child_mut("Meta") {
+            meta.set_child_text("RecycleBinUUID", &uuid_text(bin));
+            meta.set_child_text("RecycleBinChanged", &time_text(context.now));
+        }
+        bin
+    }
+
+    /// Notes a deleted entry in `Root/DeletedObjects`, which tells another client that
+    /// merges not to bring it back.
+    fn record_deletion(&mut self, uuid: Uuid, now: i64) {
+        let Some(root) = self.root.child_mut("Root") else { return };
+        let mut deleted = Element::new("DeletedObject");
+        deleted.push(Element::leaf("UUID", &uuid_text(uuid)));
+        deleted.push(Element::leaf("DeletionTime", &time_text(now)));
+        if root.child("DeletedObjects").is_none() {
+            root.push(Element::new("DeletedObjects"));
+        }
+        if let Some(objects) = root.child_mut("DeletedObjects") {
+            objects.push(deleted);
+        }
+    }
+
+    fn restore_entry(&mut self, uuid: Uuid, context: &Context) -> Result<Applied, EditError> {
+        let path = self.entry_path(uuid).ok_or_else(|| not_found_entry(uuid))?;
+        let Some((&index, parent_path)) = path.split_last() else {
+            return Err(not_found_entry(uuid));
+        };
+        let Some(bin) = self.recycle_bin().filter(|bin| self.path_is_in_bin(&path, *bin)) else {
+            return Err(EditError::Invalid(format!(
+                "(entry {uuid}): expected an entry in the recycle bin | received: one outside it"
+            )));
+        };
+        let origin = self
+            .entry(uuid)
+            .and_then(|entry| entry.child_text("PreviousParentGroup"))
+            .and_then(|text| parse_uuid_text(&text))
+            .and_then(|group| self.group_path(group))
+            .filter(|group_path| !self.path_is_in_bin(group_path, bin));
+        let parent = self.element_at_mut(parent_path).ok_or_else(|| not_found_entry(uuid))?;
+        let Node::Element(mut entry) = parent.children.remove(index) else {
+            return Err(not_found_entry(uuid));
+        };
+        entry.remove_children("PreviousParentGroup");
+        touch_location(&mut entry, context.now);
+        // The root group when the file does not say where the entry was.
+        let target = origin.unwrap_or_default();
+        let group = self.element_at_mut(&target).ok_or_else(|| not_found_entry(uuid))?;
+        insert_before_subgroups(group, entry);
+        Ok(Applied::Changed)
+    }
+
+    /// The identifiers of the entries outside any history, for callers that check what a
+    /// change touched.
+    #[must_use]
+    pub fn entry_uuids(&self) -> Vec<Uuid> {
+        fn walk(group: &Element, out: &mut Vec<Uuid>) {
+            for child in group.elements() {
+                match child.name.as_str() {
+                    "Entry" => out.extend(element_uuid(child)),
+                    "Group" => walk(child, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if let Some(root) = self.root_group() {
+            walk(root, &mut out);
+        }
+        out
+    }
+
+    /// The history of entry `uuid`, oldest first, as the titles and modification times of its
+    /// items: `(title, unix seconds)`.
+    #[must_use]
+    pub fn history_of(&self, uuid: Uuid) -> Vec<(String, Option<i64>)> {
+        let Some(entry) = self.entry(uuid) else { return Vec::new() };
+        entry
+            .child("History")
+            .into_iter()
+            .flat_map(Element::elements)
+            .map(|item| {
+                let title = item
+                    .elements()
+                    .filter(|child| child.name == "String")
+                    .find(|child| child.child_text("Key").as_deref() == Some("Title"))
+                    .and_then(|child| child.child_text("Value"))
+                    .unwrap_or_default();
+                let modified = item
+                    .child("Times")
+                    .and_then(|times| times.child_text("LastModificationTime"))
+                    .and_then(|text| crate::time::parse_time(&text));
+                (title, modified)
+            })
+            .collect()
+    }
+
+    /// The pool, renumbered for a save: the binaries that entries (history included)
+    /// refer to, in order of first reference and without duplicates, and the new index of
+    /// each old one.
+    pub(crate) fn compact_pool(&self) -> (Vec<&PoolBinary>, HashMap<String, String>) {
+        let mut kept: Vec<&PoolBinary> = Vec::new();
+        let mut by_digest: HashMap<[u8; 32], usize> = HashMap::new();
+        let mut mapping = HashMap::new();
+        for reference in crate::tree::attachment_references(&self.root) {
+            if mapping.contains_key(&reference) {
+                continue;
+            }
+            let Some(binary) =
+                reference.parse::<usize>().ok().and_then(|index| self.pool.get(index))
+            else {
+                continue;
+            };
+            let digest: [u8; 32] = Sha256::digest(binary.data.expose()).into();
+            let new_index = *by_digest.entry(digest).or_insert_with(|| {
+                kept.push(binary);
+                kept.len() - 1
+            });
+            mapping.insert(reference, new_index.to_string());
+        }
+        (kept, mapping)
+    }
+}
+
+fn not_found_entry(uuid: Uuid) -> EditError {
+    EditError::NotFound(format!(
+        "(entry {uuid}): expected an entry of the database | received: none"
+    ))
+}
+
+/// The base64 text KDBX keeps an identifier in.
+pub(crate) fn uuid_text(uuid: Uuid) -> String {
+    STANDARD.encode(uuid.as_bytes())
+}
+
+fn parse_uuid_text(text: &str) -> Option<Uuid> {
+    let bytes = decode_base64("UUID", text).ok()?;
+    <[u8; 16]>::try_from(bytes.as_slice()).ok().map(Uuid::from_bytes)
+}
+
+fn element_uuid(element: &Element) -> Option<Uuid> {
+    parse_uuid_text(&element.child_text("UUID")?)
+}
+
+/// A time as a KDBX 4 document spells it.
+fn time_text(unix: i64) -> String {
+    format_binary(unix)
+}
+
+fn times_element(now: i64) -> Element {
+    let mut times = Element::new("Times");
+    for name in ["CreationTime", "LastModificationTime", "LastAccessTime", "ExpiryTime"] {
+        times.push(Element::leaf(name, &time_text(now)));
+    }
+    times.push(Element::leaf("Expires", "False"));
+    times.push(Element::leaf("UsageCount", "0"));
+    times.push(Element::leaf("LocationChanged", &time_text(now)));
+    times
+}
+
+fn touch_modified(entry: &mut Element, now: i64) {
+    if entry.child("Times").is_none() {
+        entry.push(times_element(now));
+        return;
+    }
+    if let Some(times) = entry.child_mut("Times") {
+        times.set_child_text("LastModificationTime", &time_text(now));
+        times.set_child_text("LastAccessTime", &time_text(now));
+    }
+}
+
+/// Records that the entry moved: its `LocationChanged` time, which clients that merge use to
+/// tell which move is the newest.
+fn touch_location(entry: &mut Element, now: i64) {
+    match entry.child_mut("Times") {
+        Some(times) => times.set_child_text("LocationChanged", &time_text(now)),
+        None => entry.push(times_element(now)),
+    }
+}
+
+fn string_element(key: &str, value: &str, protected: bool) -> Element {
+    let mut element = Element::new("String");
+    element.push(Element::leaf("Key", key));
+    let mut value = Element::leaf("Value", value);
+    if protected {
+        value.set_attribute("Protected", "True");
+    }
+    element.push(value);
+    element
+}
+
+fn binary_element(name: &str, pool_index: usize) -> Element {
+    let mut element = Element::new("Binary");
+    element.push(Element::leaf("Key", name));
+    element.push(Element::new("Value").with_attribute("Ref", &pool_index.to_string()));
+    element
+}
+
+/// Puts `child` after the last entry of `group` and before its subgroups, where KeePass
+/// clients write entries.
+fn insert_before_subgroups(group: &mut Element, child: Element) {
+    let position = group
+        .children
+        .iter()
+        .position(|node| matches!(node, Node::Element(element) if element.name == "Group"));
+    match position {
+        Some(index) => group.children.insert(index, Node::Element(child)),
+        None => group.push(child),
+    }
+}
+
+fn string_key(element: &Element) -> Option<String> {
+    (element.name == "String").then(|| element.child_text("Key")).flatten()
+}
+
+/// Sets string `field` of `entry`: the first one of that name is replaced in place, and a
+/// new one goes after the last string.
+fn set_string(entry: &mut Element, field: &NewField, default_protected: bool) {
+    let existing = entry
+        .elements_mut()
+        .find(|element| string_key(element).as_deref() == Some(field.key.as_str()));
+    match existing {
+        Some(existing) => {
+            let was_protected =
+                existing.child("Value").is_some_and(|value| value.flag("Protected"));
+            let protected = field.protected.unwrap_or(was_protected);
+            *existing = string_element(&field.key, &field.value, protected);
+        }
+        None => {
+            let element = string_element(
+                &field.key,
+                &field.value,
+                field.protected.unwrap_or(default_protected),
+            );
+            let position = entry
+                .children
+                .iter()
+                .rposition(|node| matches!(node, Node::Element(child) if child.name == "String"));
+            match position {
+                Some(index) => entry.children.insert(index + 1, Node::Element(element)),
+                None => entry.push(element),
+            }
+        }
+    }
+}
+
+fn remove_string(entry: &mut Element, key: &str) {
+    entry.children.retain(
+        |node| !matches!(node, Node::Element(child) if string_key(child).as_deref() == Some(key)),
+    );
+}
+
+fn binary_key(element: &Element) -> Option<String> {
+    (element.name == "Binary").then(|| element.child_text("Key")).flatten()
+}
+
+fn set_binary(entry: &mut Element, name: &str, pool_index: usize) {
+    let element = binary_element(name, pool_index);
+    let existing = entry.elements_mut().find(|child| binary_key(child).as_deref() == Some(name));
+    match existing {
+        Some(existing) => *existing = element,
+        None => {
+            let position = entry.children.iter().rposition(|node| {
+                matches!(node, Node::Element(child) if child.name == "Binary" || child.name == "String")
+            });
+            match position {
+                Some(index) => entry.children.insert(index + 1, Node::Element(element)),
+                None => entry.push(element),
+            }
+        }
+    }
+}
+
+fn remove_binary(entry: &mut Element, name: &str) {
+    entry.children.retain(
+        |node| !matches!(node, Node::Element(child) if binary_key(child).as_deref() == Some(name)),
+    );
+}
+
+#[cfg(test)]
+mod tests;

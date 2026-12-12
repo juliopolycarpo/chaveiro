@@ -233,6 +233,11 @@ pub struct Kdbx4Writer {
     /// The attachment pool of the inner header, referenced by index.
     pub binaries: Vec<Vec<u8>>,
     pub block_size: usize,
+    /// The minor version: 0 for KDBX 4.0, 1 for 4.1.
+    pub minor: u16,
+    /// Header fields the reader does not know (a comment, public custom data), written
+    /// before the end marker.
+    pub extra_fields: Vec<(u8, Vec<u8>)>,
 }
 
 impl Default for Kdbx4Writer {
@@ -256,6 +261,8 @@ impl Kdbx4Writer {
             inner_stream_key: (0..64u8).map(|n| n ^ 0x5c).collect(),
             binaries: Vec::new(),
             block_size: 1024,
+            minor: 0,
+            extra_fields: Vec::new(),
         }
     }
 
@@ -271,6 +278,8 @@ impl Kdbx4Writer {
     #[must_use]
     pub fn header_bytes(&self) -> Vec<u8> {
         let mut fields = HeaderFields::kdbx4_aes_kdf(0);
+        fields.minor = self.minor;
+        fields.extra = self.extra_fields.clone();
         fields.cipher_id = cipher_uuid(self.cipher).to_vec();
         fields.compression = u32::from(self.compression == Compression::Gzip);
         fields.master_seed = self.master_seed.to_vec();
@@ -339,7 +348,8 @@ impl Kdbx4Writer {
             Compression::None => payload,
             Compression::Gzip => gzip_compress(&payload),
         };
-        let encrypted = encrypt_outer(self.cipher, &keys.cipher_key, &self.encryption_iv, &payload);
+        let encrypted =
+            encrypt_outer(self.cipher, &keys.cipher_key, &self.encryption_iv, &payload).unwrap();
 
         let hmac_key = block_hmac_key(&keys.hmac_base, u64::MAX);
         let mut file = header_bytes.clone();
@@ -430,7 +440,8 @@ impl Kdbx3Writer {
         };
         let mut stream = self.stream_start_bytes.to_vec();
         stream.extend(write_hashed_blocks(&payload, self.block_size));
-        let encrypted = encrypt_outer(self.cipher, &keys.cipher_key, &self.encryption_iv, &stream);
+        let encrypted =
+            encrypt_outer(self.cipher, &keys.cipher_key, &self.encryption_iv, &stream).unwrap();
         let mut file = header_bytes;
         file.extend(encrypted);
         file

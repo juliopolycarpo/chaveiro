@@ -91,6 +91,24 @@ impl VariantDictionary {
         self.entries.iter().rev().find(|(key, _)| key == name).map(|(_, value)| value)
     }
 
+    /// The dictionary as bytes, every entry as parsed and in the same order, except that
+    /// the byte-array entry `name` (the KDF seed or salt) holds `replacement`. A new save
+    /// draws a new seed and keeps every other parameter, including those this crate does
+    /// not know.
+    pub(crate) fn encode_replacing_bytes(&self, name: &str, replacement: &[u8]) -> Vec<u8> {
+        let entries: Vec<(&str, Variant)> = self
+            .entries
+            .iter()
+            .map(|(key, value)| match value {
+                Variant::Bytes(_) if key == name => {
+                    (key.as_str(), Variant::Bytes(replacement.to_vec()))
+                }
+                other => (key.as_str(), other.clone()),
+            })
+            .collect();
+        encode(&entries)
+    }
+
     /// A required `UInt32`.
     pub(crate) fn require_u32(&self, name: &'static str) -> Result<u32, KdbxError> {
         match self.get(name) {
@@ -196,8 +214,7 @@ fn array<const N: usize>(value: &[u8]) -> [u8; N] {
     out
 }
 
-/// Serialises entries in the format [`VariantDictionary::parse`] reads. Test support only.
-#[cfg(any(test, feature = "test-support"))]
+/// Serialises entries in the format [`VariantDictionary::parse`] reads.
 pub(crate) fn encode(entries: &[(&str, Variant)]) -> Vec<u8> {
     let mut out = SUPPORTED_VERSION.to_le_bytes().to_vec();
     for (name, value) in entries {

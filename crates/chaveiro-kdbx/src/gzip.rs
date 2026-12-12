@@ -151,13 +151,12 @@ fn header_length(input: &[u8]) -> Result<usize, KdbxError> {
     Ok(input.len() - header.remaining())
 }
 
-/// Wraps `data` in a gzip member. Test support only: the crate reads databases, it never
-/// writes one.
-#[cfg(any(test, feature = "test-support"))]
+/// Wraps `data` in a gzip member, with the CRC-32 and size trailer [`gunzip`] checks.
 pub(crate) fn gzip_compress(data: &[u8]) -> Vec<u8> {
     let mut member = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
     member.extend(miniz_oxide::deflate::compress_to_vec(data, 6));
     member.extend(crc32fast::hash(data).to_le_bytes());
+    // The trailer holds the size modulo 2^32, as RFC 1952 says.
     member.extend((data.len() as u32).to_le_bytes());
     member
 }

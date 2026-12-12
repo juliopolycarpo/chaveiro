@@ -1,6 +1,6 @@
 [package]
 name = "chaveiro-kdbx"
-description = "Read-only, sans-I/O reader for KeePass KDBX 3.1 and 4.x databases"
+description = "Sans-I/O reader for KeePass KDBX 3.1 and 4.x databases and editor for KDBX 4"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,8 +9,9 @@ license.workspace = true
 publish = false
 
 [features]
-# A KDBX writer and fixture builders, for the tests of the crates that read databases. The
-# reader itself never writes a file; the writer is also compiled for this crate's own tests.
+# A KDBX writer and fixture builders, for the tests of the crates that read databases. It
+# builds files from scratch with chosen parameters; the editor, which changes existing
+# databases, is always compiled.
 test-support = []
 
 [dependencies]

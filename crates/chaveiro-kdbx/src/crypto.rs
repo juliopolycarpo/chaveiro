@@ -59,7 +59,6 @@ pub(crate) fn block_hmac_key(base: &[u8; 64], index: u64) -> Zeroizing<[u8; 64]>
 }
 
 /// HMAC-SHA256 over the concatenation of `parts`.
-#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     let mut mac = new_hmac(key);
     for part in parts {
@@ -187,7 +186,6 @@ impl InnerStreamKind {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn id(self) -> u32 {
         match self {
             Self::Salsa20 => 2,
@@ -245,45 +243,67 @@ impl InnerStream {
     }
 }
 
-/// Encrypts `plaintext` with the outer cipher, padding the CBC ciphers with PKCS#7. Test
-/// support only.
-#[cfg(any(test, feature = "test-support"))]
+/// Encrypts `plaintext` with the outer cipher, padding the CBC ciphers with PKCS#7. The
+/// output is ciphertext, so it needs no wiping; the plaintext copy that padding needs is
+/// wiped here.
 pub(crate) fn encrypt_outer(
     cipher: Cipher,
     key: &[u8; 32],
     iv: &[u8],
     plaintext: &[u8],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, KdbxError> {
     use aes::cipher::block_padding::Pkcs7;
     use aes::cipher::{BlockCipherEncrypt, BlockModeEncrypt};
 
-    #[allow(clippy::expect_used, clippy::indexing_slicing)]
-    fn cbc_encrypt<C>(key: &[u8], iv: &[u8], plaintext: &[u8]) -> Vec<u8>
+    fn cbc_encrypt<C>(
+        what: &'static str,
+        key: &[u8],
+        iv: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, KdbxError>
     where
         C: BlockCipherEncrypt + KeyInit,
     {
         let padded = (plaintext.len() / BLOCK + 1) * BLOCK;
-        let mut buffer = vec![0u8; padded];
-        buffer[..plaintext.len()].copy_from_slice(plaintext);
-        let encryptor =
-            cbc::Encryptor::<C>::new_from_slices(key, iv).expect("test key and IV sizes");
-        encryptor.encrypt_padded::<Pkcs7>(&mut buffer, plaintext.len()).expect("room for padding");
+        let mut buffer = Zeroizing::new(vec![0u8; padded]);
         buffer
-    }
-
-    #[allow(clippy::expect_used)]
-    fn chacha_encrypt(key: &[u8], iv: &[u8], plaintext: &[u8]) -> Vec<u8> {
-        let mut buffer = plaintext.to_vec();
-        ChaCha20::new_from_slices(key, iv)
-            .expect("test key and nonce sizes")
-            .apply_keystream(&mut buffer);
-        buffer
+            .get_mut(..plaintext.len())
+            .ok_or_else(|| KdbxError::corrupt(what, "room for the plaintext", "none"))?
+            .copy_from_slice(plaintext);
+        let encryptor = cbc::Encryptor::<C>::new_from_slices(key, iv).map_err(|_| {
+            KdbxError::corrupt(
+                what,
+                "a 32-byte key and a 16-byte IV",
+                format!("{} and {} bytes", key.len(), iv.len()),
+            )
+        })?;
+        let sealed = encryptor
+            .encrypt_padded::<Pkcs7>(&mut buffer, plaintext.len())
+            .map_err(|_| KdbxError::corrupt(what, "room for the padding", "none"))?;
+        Ok(sealed.to_vec())
     }
 
     match cipher {
-        Cipher::Aes256Cbc => cbc_encrypt::<Aes256>(key, iv, plaintext),
-        Cipher::Twofish256Cbc => cbc_encrypt::<Twofish>(key, iv, plaintext),
-        Cipher::ChaCha20 => chacha_encrypt(key, iv, plaintext),
+        Cipher::Aes256Cbc => cbc_encrypt::<Aes256>("AES-256-CBC", key, iv, plaintext),
+        Cipher::Twofish256Cbc => cbc_encrypt::<Twofish>("Twofish-CBC", key, iv, plaintext),
+        Cipher::ChaCha20 => {
+            let mut stream = ChaCha20::new_from_slices(key, iv).map_err(|_| {
+                KdbxError::corrupt(
+                    "ChaCha20 key and nonce",
+                    "a 32-byte key and a 12-byte nonce",
+                    format!("{} and {} bytes", key.len(), iv.len()),
+                )
+            })?;
+            let mut buffer = plaintext.to_vec();
+            stream.try_apply_keystream(&mut buffer).map_err(|_| {
+                KdbxError::limit(
+                    "ChaCha20 keystream bytes",
+                    1 << 38,
+                    format!("{} bytes", plaintext.len()),
+                )
+            })?;
+            Ok(buffer)
+        }
     }
 }
 
@@ -379,7 +399,8 @@ mod tests {
     fn every_outer_cipher_round_trips_and_a_wrong_key_does_not_decrypt() {
         for cipher in [Cipher::Aes256Cbc, Cipher::Twofish256Cbc, Cipher::ChaCha20] {
             let iv = vec![9u8; cipher.iv_length()];
-            let sealed = encrypt_outer(cipher, &[4; 32], &iv, b"the quick brown fox jumps over");
+            let sealed =
+                encrypt_outer(cipher, &[4; 32], &iv, b"the quick brown fox jumps over").unwrap();
             let mut plain = decrypt_outer(cipher, &[4; 32], &iv, &sealed).unwrap();
             if cipher.is_block_mode() {
                 assert_eq!(sealed.len(), 32);

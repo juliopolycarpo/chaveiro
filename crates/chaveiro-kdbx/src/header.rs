@@ -80,6 +80,15 @@ impl Cipher {
         }
     }
 
+    /// The cipher id the header field 2 holds.
+    pub(crate) fn id_bytes(self) -> [u8; 16] {
+        match self {
+            Self::Aes256Cbc => CIPHER_AES256,
+            Self::ChaCha20 => CIPHER_CHACHA20,
+            Self::Twofish256Cbc => CIPHER_TWOFISH,
+        }
+    }
+
     /// True for the block ciphers, whose output carries PKCS#7 padding.
     pub(crate) fn is_block_mode(self) -> bool {
         !matches!(self, Self::ChaCha20)
@@ -113,6 +122,12 @@ pub struct Header {
     pub(crate) master_seed: [u8; 32],
     pub(crate) encryption_iv: Vec<u8>,
     kdf: KdfParameters,
+    /// The KDBX 4 KDF dictionary as the file holds it, which a save keeps whole and edits
+    /// only in its seed.
+    pub(crate) kdf_dictionary: Option<VariantDictionary>,
+    /// KDBX 4 header fields this crate does not read (the comment, the public custom data of
+    /// plugins), in file order, which a save writes back as they are.
+    pub(crate) extra_fields: Vec<(u8, Vec<u8>)>,
     pub(crate) legacy: Option<LegacyFields>,
     raw: Vec<u8>,
     header_digest: [u8; 32],
@@ -209,6 +224,7 @@ impl Header {
         let is_v4 = major == 4;
 
         let mut fields = RawFields::default();
+        let mut extra_fields = Vec::new();
         loop {
             let id = cursor.u8("header field id")?;
             let length = if is_v4 {
@@ -238,7 +254,11 @@ impl Header {
                 FIELD_INNER_STREAM_ID if !is_v4 => fields.inner_stream_id = Some(data),
                 FIELD_KDF_PARAMETERS if is_v4 => fields.kdf_parameters = Some(data),
                 // Comment, public custom data and fields this crate does not know.
-                _ => {}
+                _ => {
+                    if is_v4 {
+                        extra_fields.push((id, data.to_vec()));
+                    }
+                }
             }
         }
         let header_length = bytes.len() - cursor.remaining();
@@ -256,10 +276,15 @@ impl Header {
             ));
         }
 
-        let (kdf, legacy, kdf_identity) = if is_v4 {
+        let (kdf, legacy, kdf_identity, kdf_dictionary) = if is_v4 {
             let raw_parameters = required(fields.kdf_parameters, "KDF parameters")?;
             let dictionary = VariantDictionary::parse(raw_parameters)?;
-            (KdfParameters::from_dictionary(&dictionary)?, None, raw_parameters.to_vec())
+            (
+                KdfParameters::from_dictionary(&dictionary)?,
+                None,
+                raw_parameters.to_vec(),
+                Some(dictionary),
+            )
         } else {
             let seed =
                 fixed::<32>("transform seed", required(fields.transform_seed, "transform seed")?)?;
@@ -280,7 +305,7 @@ impl Header {
                 )?),
             };
             let identity = kdf.identity_bytes();
-            (kdf, Some(legacy), identity)
+            (kdf, Some(legacy), identity, None)
         };
         let header_digest: [u8; 32] = Sha256::digest(&raw).into();
         let kdf_digest: [u8; 32] = Sha256::new()
@@ -296,6 +321,8 @@ impl Header {
             master_seed,
             encryption_iv: encryption_iv.to_vec(),
             kdf,
+            kdf_dictionary,
+            extra_fields,
             legacy,
             raw,
             header_digest,
@@ -381,6 +408,8 @@ impl Header {
             master_seed: [0; 32],
             encryption_iv: vec![0; 16],
             kdf,
+            kdf_dictionary: None,
+            extra_fields: Vec::new(),
             legacy: None,
             raw: vec![0],
             header_digest: [0; 32],

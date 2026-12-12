@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! A read-only KeePass (KDBX 3.1, 4.0 and 4.1) database reader with no I/O.
+//! A KeePass (KDBX 3.1, 4.0 and 4.1) database reader, and an editor for KDBX 4, with no I/O.
 //!
-//! The caller hands over the bytes of a file and gets groups, entries and attachments back.
-//! Nothing here touches the file system, the network or the clock, and nothing writes a
-//! database. Opening is three steps, so the caller decides what runs and when:
+//! The caller hands over the bytes of a file and gets groups, entries and attachments back,
+//! or changes the database and gets the bytes of the new file. Nothing here touches the file
+//! system, the network, the clock or a random source: the caller passes the time and the
+//! random bytes in. Opening is three steps, so the caller decides what runs and when:
 //!
 //! 1. [`Header::parse`] reads the outer header. It derives nothing, so it is cheap and safe
 //!    on any input. It tells the caller the version, ciphers and the [`Kdf`] parameters.
@@ -65,6 +66,18 @@
 //! plugin and KeePassXC keep with an SSH key: whether the key may be used, and whether it
 //! is an attachment of the entry or a file. See [`KeeAgentSettings`].
 //!
+//! # Editing
+//!
+//! An [`Editor`] reads the whole document, keeps every element and attribute it does not
+//! understand (custom data, icons, deleted objects, plugin settings, history), and applies
+//! a [`Change`]: adding, editing, removing or restoring an entry. [`Editor::save`] writes it
+//! as a new file with a new master seed, IV, KDF seed and inner stream key, the same KDF cost
+//! and ciphers, and an attachment pool that is garbage-collected and deduplicated. Only
+//! KDBX 4 is written; a KDBX 3 file stays read-only here. Comments in the XML are dropped.
+//!
+//! [`Editor::apply_over`] applies a change made on one version of a file to a newer version
+//! another program saved, and refuses when the two touched the same field of an entry.
+//!
 //! # Test support
 //!
 //! The `test-support` feature exposes the `test_support` module, a KDBX writer for building files
@@ -77,6 +90,7 @@ mod bytes;
 mod crypto;
 mod database;
 mod document;
+mod editor;
 mod error;
 mod gzip;
 mod header;
@@ -86,7 +100,9 @@ mod key;
 mod keyfile;
 mod limits;
 mod model;
+mod save;
 mod time;
+mod tree;
 mod variant;
 mod xml;
 
@@ -95,6 +111,9 @@ mod mutation_tests;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
+pub use editor::{
+    Applied, Change, Context, EditError, Editor, EntryEdit, NewAttachment, NewEntry, NewField,
+};
 pub use error::KdbxError;
 pub use header::{Cipher, Compression, Header, Version};
 pub use kdf::{Argon2Variant, Kdf, TransformLimits};
@@ -105,3 +124,4 @@ pub use model::{
     Attachment, Database, Entry, Field, Group, KEEAGENT_SETTINGS_ATTACHMENT, SecretBytes,
     SecretString, Times, Uuid,
 };
+pub use save::Saved;

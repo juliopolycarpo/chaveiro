@@ -507,3 +507,57 @@ fn the_editor_saves_every_kdbx4_fixture_with_the_edit_and_all_else_kept() {
         assert_eq!(after.recycle_bin_uuid(), before.recycle_bin_uuid(), "{file}: recycle bin");
     }
 }
+
+/// The two `kdbx4-keepassxc-history-full` databases (see the README): KeePassXC wrote the first,
+/// with an entry whose history already holds `HistoryMaxItems` (3) items, an attachment,
+/// custom strings, entry and database custom data and tags. chaveiro edited it to make the
+/// second, and `keepassxc-cli` opened and exported both.
+#[test]
+fn a_database_chaveiro_edited_keeps_what_keepassxc_wrote_and_the_history_limit() {
+    let rich = Uuid::from_bytes([0x11; 16]);
+    let read = |name: &str| {
+        let bytes = fixture(name);
+        let header = Header::parse(&bytes).unwrap();
+        let transformed =
+            header.transform(&PASSWORD_ONLY.composite(), &TransformLimits::default()).unwrap();
+        let database = Database::open(&bytes, &header, &transformed).unwrap();
+        let editor = Editor::open(&bytes, &header, &transformed, &ParseLimits::default()).unwrap();
+        (database, editor)
+    };
+    let (original, original_editor) = read("kdbx4-keepassxc-history-full.kdbx");
+    let (edited, edited_editor) = read("kdbx4-keepassxc-history-full-edited-by-chaveiro.kdbx");
+
+    let (was, is) = (entry(&original, "Rich login"), entry(&edited, "Rich login"));
+    assert_eq!(
+        (was.password().unwrap().expose(), is.password().unwrap().expose()),
+        ("old-secret-1", "new-secret-2")
+    );
+    assert_eq!(
+        (was.url(), is.url()),
+        (Some("https://rich.example/v2"), Some("https://rich.example/v3"))
+    );
+    for kept in ["UserName", "Notes", "Account ID", "Security answer"] {
+        let field =
+            |entry: &Entry| entry.field(kept).map(|f| (f.value.expose().to_owned(), f.protected));
+        assert_eq!(field(is), field(was), "(edited entry): expected {kept} unchanged");
+    }
+    assert_eq!(is.tags, was.tags, "(edited entry): tags");
+    assert_eq!(
+        is.attachment("hello.txt").unwrap().data.expose(),
+        was.attachment("hello.txt").unwrap().data.expose(),
+        "(edited entry): the attachment"
+    );
+    assert_eq!(
+        entry(&edited, "Untouched").password().unwrap().expose(),
+        "untouched-secret",
+        "(other entry): expected it unchanged"
+    );
+    // The history was at its limit: the oldest item went, the replaced state came in, and
+    // the count stayed at the limit.
+    assert_eq!(original_editor.history_of(rich).len(), 3, "(history before): the limit");
+    assert_eq!(edited_editor.history_of(rich).len(), 3, "(history after): the limit");
+    assert!(
+        is.times.last_modification > was.times.last_modification,
+        "(edited entry): expected a later modification time"
+    );
+}

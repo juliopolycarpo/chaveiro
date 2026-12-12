@@ -94,6 +94,25 @@ the header dumps of repeated saves (three saves per format) showed new seeds eve
 transformed key opens only the exact file it was derived for; the composite key opens every save.
 `a_file_saved_again_by_keepassxc_needs_a_new_transform_but_the_same_composite_key` covers it.
 
+## Edited by chaveiro
+
+Two small databases, both opened by password `fixture-password`, show an edit by chaveiro's
+editor next to the KeePassXC original:
+
+- `kdbx4-keepassxc-history-full.kdbx`: KeePassXC 2.7.10 wrote it. `keepassxc-cli import` read
+  an XML with `HistoryMaxItems` 3, database custom data, and an entry "Rich login" with
+  custom strings (one protected), tags and entry custom data; then
+  `attachment-import` added `hello.txt` and two `edit` commands filled the history to its limit
+  (3 items). A second entry "Untouched" is the control. The password is `old-secret-1`.
+- `kdbx4-keepassxc-history-full-edited-by-chaveiro.kdbx`: the same file after `chaveiro vault
+  edit 'Rich login'` through a running agent (new password `new-secret-2`, a new URL), saved by
+  chaveiro, then read by `keepassxc-cli` (`show --all`, `attachment-export`, `export`). The XML
+  KeePassXC exports for the two differs in the password, the URL, the entry's modification
+  and access times, and the history (oldest item out, the replaced state in); the entry's
+  attachment, strings, tags and custom data, the other entry and the database's metadata and
+  custom data export the same. KeePassXC's own `_LAST_MODIFIED` custom data is stamped with
+  the time of each export and is left out of that comparison.
+
 `source.xml` is the import source, kept so the fixtures can be rebuilt; the KDBX 4 databases
 additionally had `<CustomData><Item><Key>fixture</Key><Value>1</Value></Item></CustomData>`
 inserted before the first `<History>`.

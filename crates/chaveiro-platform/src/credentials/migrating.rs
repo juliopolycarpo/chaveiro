@@ -159,8 +159,10 @@ impl<Current: MigrationTarget, Legacy: CredentialStore> CredentialStore
     }
 }
 
+// Visible to the sibling modules that build on a `MigratingStore`, so they test against the
+// same in-memory fake.
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
@@ -192,10 +194,10 @@ mod tests {
 
     /// An in-memory store whose state the test keeps a handle to.
     #[derive(Clone, Default, Debug)]
-    struct MemoryStore(Arc<MemoryState>);
+    pub(in crate::credentials) struct MemoryStore(Arc<MemoryState>);
 
     impl MemoryStore {
-        fn holds(&self, name: &str) -> bool {
+        pub(in crate::credentials) fn holds(&self, name: &str) -> bool {
             self.0.entries.lock().unwrap().contains_key(name)
         }
     }

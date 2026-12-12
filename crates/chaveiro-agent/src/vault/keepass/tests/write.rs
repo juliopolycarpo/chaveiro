@@ -347,6 +347,9 @@ mod through_the_daemon {
     pub(super) struct Removed {
         pub(super) dialog: Vec<prompt::PromptRequest>,
         pub(super) answer: Response,
+        /// What `vault-status` said just before the remove: what a client words its
+        /// button and its waiting line by.
+        pub(super) status_before: Response,
         pub(super) audit: Vec<String>,
         /// The database file as it is after the remove.
         pub(super) database: PathBuf,
@@ -383,6 +386,7 @@ mod through_the_daemon {
         let requester = Requester::default();
         let caller =
             Caller { requester: &requester, hung_up: &|| false, terminal: None, window: false };
+        let status_before = respond(daemon.state(), &Request::VaultStatus, &caller);
         let answer = respond(daemon.state(), &Request::VaultTrash { item: "beta".into() }, &caller);
         let audit = fs::read_to_string(sandbox.options.paths.audit_log())
             .unwrap_or_default()
@@ -390,13 +394,29 @@ mod through_the_daemon {
             .filter(|line| line.contains(r#""action":"write""#))
             .map(str::to_owned)
             .collect();
-        Removed { dialog: dialog.shown(), answer, audit, database, _sandbox: sandbox }
+        Removed {
+            dialog: dialog.shown(),
+            answer,
+            status_before,
+            audit,
+            database,
+            _sandbox: sandbox,
+        }
     }
 }
 
 #[test]
 fn removing_from_a_database_without_a_bin_asks_to_delete_for_good_and_says_it_did() {
     let removed = through_the_daemon::remove_beta("rm-no-bin-daemon", false);
+
+    let chaveiro_proto::Response::Vault(status) = &removed.status_before else {
+        panic!("(status): expected vault | received: {:?}", removed.status_before);
+    };
+    assert!(
+        status.trash_deletes_for_good,
+        "(vault-status, no recycle bin): expected trash_deletes_for_good, so the window words \
+         its waiting line as a delete | received: {status:?}"
+    );
 
     let [asked] = removed.dialog.as_slice() else {
         panic!("(dialog): expected one question | received: {:?}", removed.dialog);
@@ -439,6 +459,14 @@ fn removing_from_a_database_without_a_bin_asks_to_delete_for_good_and_says_it_di
 #[test]
 fn removing_from_a_database_with_a_bin_still_asks_to_move_to_the_trash() {
     let removed = through_the_daemon::remove_beta("rm-bin-daemon", true);
+
+    let chaveiro_proto::Response::Vault(status) = &removed.status_before else {
+        panic!("(status): expected vault | received: {:?}", removed.status_before);
+    };
+    assert!(
+        !status.trash_deletes_for_good,
+        "(vault-status, with a recycle bin): expected a move to the trash | received: {status:?}"
+    );
 
     let [asked] = removed.dialog.as_slice() else {
         panic!("(dialog): expected one question | received: {:?}", removed.dialog);

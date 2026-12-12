@@ -857,6 +857,14 @@ pub struct VaultStatus {
     /// the server. Absent otherwise, and from a daemon older than the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keyring_problem: Option<String>,
+    /// A [`Request::VaultTrash`] deletes an item for good in this vault now, so no
+    /// `vault-restore` brings it back: a KeePass database with its recycle bin turned off.
+    /// A client words the button, the line that waits for the dialog and the question before
+    /// it as a delete, as the dialog itself does. Only an unlocked vault knows; it is false
+    /// while locked, and from a daemon older than the field, which reads as a move to the
+    /// trash.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub trash_deletes_for_good: bool,
 }
 
 /// The kinds of source a vault comes from.
@@ -4109,7 +4117,35 @@ mod tests {
             login_method: None,
             warnings: Vec::new(),
             keyring_problem: None,
+            trash_deletes_for_good: false,
         }
+    }
+
+    #[test]
+    fn a_vault_status_says_a_trash_deletes_for_good_only_when_it_does() {
+        let no_bin = VaultStatus {
+            kind: VaultKind::Keepass,
+            trash_deletes_for_good: true,
+            ..sample_vault()
+        };
+        let line = serde_json::to_string(&no_bin).unwrap();
+        assert!(
+            line.ends_with("\"ssh_keys\":2,\"trash_deletes_for_good\":true}"),
+            "(trash_deletes_for_good on the wire): expected it last, as true | received: {line}"
+        );
+        assert_eq!(serde_json::from_str::<VaultStatus>(&line).unwrap(), no_bin);
+        assert!(
+            !serde_json::to_string(&sample_vault()).unwrap().contains("trash_deletes_for_good"),
+            "(vault with a trash): expected the field left out"
+        );
+
+        // A daemon older than the field says nothing, and its trash moves to the trash.
+        let old = "{\"server\":\"~/work.kdbx\",\"kind\":\"keepass\",\"state\":\"unlocked\",\
+                   \"ssh_keys\":2}";
+        assert!(
+            !serde_json::from_str::<VaultStatus>(old).unwrap().trash_deletes_for_good,
+            "(status of an older daemon): expected a move to the trash"
+        );
     }
 
     #[test]

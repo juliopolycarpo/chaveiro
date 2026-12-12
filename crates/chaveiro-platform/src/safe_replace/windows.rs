@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Putting the rewritten configuration in place on Windows.
+//! Putting a replacement file in place on Windows.
 
 #![allow(unsafe_code)]
 
@@ -15,10 +15,9 @@ use crate::win32::last_error;
 /// Moves `from` to `to`, keeping the identity of a file already at `to`.
 ///
 /// A plain rename would leave the new file with the access list it was born with, the
-/// one its directory hands down, and drop a list the user set on the configuration
-/// itself. `ReplaceFileW` gives the new contents the old file's access list, attributes
+/// one its directory hands down, and drop a list the user set on the file itself. `ReplaceFileW` gives the new contents the old file's access list, attributes
 /// and creation time. It fails without touching the old file when it cannot do that.
-pub(super) fn rename_into_place(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_into_place(from: &Path, to: &Path) -> io::Result<()> {
     if !to.try_exists()? {
         return fs::rename(from, to);
     }
@@ -54,8 +53,9 @@ mod tests {
     };
     use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
 
-    use super::super::ConfigFile;
+    use super::super::{SystemSteps, replace_file};
     use super::*;
+    use crate::config_file::ConfigFile;
     use crate::credentials::file::tests::ScratchDirectory;
     use crate::win32::{CurrentUser, LocalAllocation, from_wide_nul};
 
@@ -142,6 +142,25 @@ mod tests {
             access_list_of(&path),
             restricted,
             "(access list after replace): expected the old file's own list"
+        );
+    }
+
+    #[test]
+    fn a_replaced_file_keeps_the_access_list_it_had_before() {
+        let scratch = ScratchDirectory::new("replace-access-list");
+        fs::create_dir_all(scratch.path()).unwrap();
+        let path = scratch.path().join("vault.kdbx");
+        fs::write(&path, b"old").unwrap();
+        restrict_to_current_user(&path);
+        let restricted = access_list_of(&path);
+
+        replace_file(&path, b"new", &SystemSteps::new(), &mut |_| Ok(())).unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(
+            access_list_of(&path),
+            restricted,
+            "(access list after replace_file): expected the old file's own list"
         );
     }
 

@@ -28,10 +28,9 @@ use super::{AutostartState, Enabled};
 /// The launchd label of the agent registered through `SMAppService`. It differs from
 /// [`AGENT_LABEL`] so that a LaunchAgent an earlier version loaded, which may be running,
 /// never collides with this job in launchd; `enable` removes that LaunchAgent's file, and
-/// the label of the bundled job is the bundle identifier and a role. Only the tests read
-/// it: `SMAppService` is asked for the file name below, and launchd gets the label from the
-/// file.
-#[cfg(test)]
+/// the label of the bundled job is the bundle identifier and a role. `SMAppService` is asked
+/// for the file name below and launchd gets the label from the file; `launchctl` is asked
+/// for the job by this label, to start a registered agent that has stopped.
 pub(crate) const BUNDLED_AGENT_LABEL: &str = "io.github.juliopolycarpo.chaveiro.bundled-agent";
 
 /// The file name of the bundled property list, in `Contents/Library/LaunchAgents`, which
@@ -194,12 +193,19 @@ impl<Services: ServiceManagement, Signing: CodeSigning, Launch: Launchctl>
             return self.launch_agents.install(&agent_launch_agent(program));
         };
         let mut status = self.services.status(BUNDLED_AGENT_PLIST)?;
-        if matches!(status, ServiceStatus::NotRegistered | ServiceStatus::NotFound) {
+        let registered_before =
+            !matches!(status, ServiceStatus::NotRegistered | ServiceStatus::NotFound);
+        if !registered_before {
             self.services.register(BUNDLED_AGENT_PLIST)?;
             status = self.services.status(BUNDLED_AGENT_PLIST)?;
         }
         let enabled = match status {
-            // `register` bootstraps the job, so the agent starts now.
+            // `register` bootstraps the job, so a new registration starts the agent. One
+            // that was there already says nothing of whether the agent runs: it may have
+            // exited since, and is started unless it runs.
+            ServiceStatus::Enabled if registered_before => {
+                self.launch_agents.start_if_stopped(BUNDLED_AGENT_LABEL)?
+            }
             ServiceStatus::Enabled => Enabled::Now,
             ServiceStatus::RequiresApproval => Enabled::NeedsApproval,
             ServiceStatus::NotRegistered | ServiceStatus::NotFound => {
@@ -236,6 +242,7 @@ mod tests {
     use std::fs;
 
     use super::super::launch_agent::LaunchctlOutput;
+    use super::super::launch_agent::tests::RecordingLaunchctl;
     use super::*;
 
     const DOMAIN: &str = "gui/501";
@@ -555,6 +562,65 @@ TeamIdentifier=not set
             services.calls(),
             [format!("status {BUNDLED_AGENT_PLIST}")],
             "(SMAppService calls of enable when registered): expected the status alone"
+        );
+    }
+
+    /// A registrar over `launchctl` as the test scripts it.
+    fn registrar_with<'a>(
+        install: &ScratchInstall,
+        services: &'a RecordingServiceManagement,
+        launchctl: &'a RecordingLaunchctl,
+    ) -> Registrar<&'a RecordingServiceManagement, NamedSigning, &'a RecordingLaunchctl> {
+        Registrar::new(
+            services,
+            NamedSigning { developer_id: true },
+            LaunchAgents::new(install.launch_agents_directory(), DOMAIN.to_owned(), launchctl),
+        )
+    }
+
+    #[test]
+    fn enable_starts_a_registered_agent_that_has_stopped() {
+        let install = ScratchInstall::new("restart").with_bundled_plist();
+        let services = RecordingServiceManagement::new(ServiceStatus::Enabled);
+        // Loaded and shown without a process, as after the agent exited.
+        let launchctl = RecordingLaunchctl::stopped();
+        let enabled = registrar_with(&install, &services, &launchctl).enable(&install.agent());
+        assert_eq!(enabled.unwrap(), Enabled::Now, "(enable of a stopped registered agent)");
+        assert!(
+            launchctl.calls().contains(&format!("kickstart {DOMAIN}/{BUNDLED_AGENT_LABEL}")),
+            "(launchctl calls): expected a kickstart of the bundled label | received: {:?}",
+            launchctl.calls()
+        );
+        assert!(
+            !launchctl.calls().iter().any(|call| call.starts_with("bootout")),
+            "(launchctl calls): expected nothing booted out | received: {:?}",
+            launchctl.calls()
+        );
+    }
+
+    #[test]
+    fn enable_leaves_a_running_registered_agent_alone() {
+        let install = ScratchInstall::new("running").with_bundled_plist();
+        let services = RecordingServiceManagement::new(ServiceStatus::Enabled);
+        let launchctl = RecordingLaunchctl::running();
+        registrar_with(&install, &services, &launchctl).enable(&install.agent()).unwrap();
+        assert_eq!(
+            launchctl.calls(),
+            [format!("print {DOMAIN}/{BUNDLED_AGENT_LABEL}")],
+            "(launchctl calls for a running agent): expected a look and no kickstart"
+        );
+    }
+
+    #[test]
+    fn a_new_registration_is_not_kickstarted() {
+        let install = ScratchInstall::new("fresh").with_bundled_plist();
+        let services = RecordingServiceManagement::new(ServiceStatus::NotRegistered);
+        let launchctl = RecordingLaunchctl::default();
+        registrar_with(&install, &services, &launchctl).enable(&install.agent()).unwrap();
+        assert!(
+            launchctl.calls().iter().all(|call| !call.starts_with("kickstart")),
+            "(launchctl calls after register): expected no kickstart | received: {:?}",
+            launchctl.calls()
         );
     }
 

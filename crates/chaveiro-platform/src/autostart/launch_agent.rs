@@ -512,6 +512,27 @@ impl<L: Launchctl> LaunchAgents<L> {
         }
     }
 
+    /// Starts the loaded job `label` when it has no process, and leaves one that runs alone:
+    /// it holds unlocked keys. For a job another mechanism loaded, such as `SMAppService`,
+    /// whose property list this does not write. `kickstart` has no `-k`, so it never
+    /// restarts.
+    ///
+    /// Returns [`Enabled::AtNextLogin`] when there is no login session to start it in.
+    ///
+    /// # Errors
+    ///
+    /// launchctl's failure, such as a job that is not loaded.
+    pub(crate) fn start_if_stopped(&self, label: &str) -> io::Result<Enabled> {
+        if matches!(self.job_state(label)?, JobState::Running { .. }) {
+            return Ok(Enabled::Now);
+        }
+        let target = self.service_target(label);
+        Ok(match run_unless_no_session(&self.launchctl, &["kickstart", &target])? {
+            Some(_) => Enabled::Now,
+            None => Enabled::AtNextLogin,
+        })
+    }
+
     /// Removes the property list of `label`, so nothing starts it at the next login.
     /// launchctl is not called: a running copy keeps running until it exits or the user
     /// logs out, and a loaded copy with no process is harmless until then; the next
@@ -559,7 +580,7 @@ impl<L: Launchctl> LaunchAgents<L> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::autostart) mod tests {
     use std::cell::RefCell;
 
     use super::*;
@@ -572,8 +593,10 @@ mod tests {
     /// `print-disabled` lists the agent as `disabled` when `disabled`; a command listed in
     /// `failing` fails; a command listed in `without_session` fails as it does with no
     /// `gui/<uid>` domain; `missing` makes every call fail as if the program were not there.
+    ///
+    /// Visible to the registrar's tests, which check what it asks launchctl to do.
     #[derive(Default)]
-    struct RecordingLaunchctl {
+    pub(in crate::autostart) struct RecordingLaunchctl {
         calls: RefCell<Vec<String>>,
         loaded: bool,
         running: bool,
@@ -587,7 +610,17 @@ mod tests {
     }
 
     impl RecordingLaunchctl {
-        fn calls(&self) -> Vec<String> {
+        /// A job that is loaded and has no process.
+        pub(in crate::autostart) fn stopped() -> Self {
+            Self { loaded: true, ..Self::default() }
+        }
+
+        /// A job that is loaded and has a process.
+        pub(in crate::autostart) fn running() -> Self {
+            Self { loaded: true, running: true, ..Self::default() }
+        }
+
+        pub(in crate::autostart) fn calls(&self) -> Vec<String> {
             self.calls.borrow().clone()
         }
     }
@@ -681,6 +714,44 @@ mod tests {
             retry_interval: Duration::ZERO,
             ..LaunchAgents::new(scratch.directory(), DOMAIN.to_owned(), launchctl)
         }
+    }
+
+    #[test]
+    fn a_stopped_job_is_kickstarted_and_a_running_one_is_left_alone() {
+        let scratch = ScratchLaunchAgentsDirectory::new("start");
+        let stopped = RecordingLaunchctl { loaded: true, ..Default::default() };
+        assert_eq!(agents(&scratch, &stopped).start_if_stopped(AGENT_LABEL).unwrap(), Enabled::Now);
+        assert_eq!(
+            stopped.calls(),
+            [format!("print {DOMAIN}/{AGENT_LABEL}"), format!("kickstart {DOMAIN}/{AGENT_LABEL}")],
+            "(launchctl calls for a stopped job): expected print, then kickstart without -k"
+        );
+
+        let running = RecordingLaunchctl { loaded: true, running: true, ..Default::default() };
+        assert_eq!(agents(&scratch, &running).start_if_stopped(AGENT_LABEL).unwrap(), Enabled::Now);
+        assert_eq!(
+            running.calls(),
+            [format!("print {DOMAIN}/{AGENT_LABEL}")],
+            "(launchctl calls for a running job): expected print alone, nothing restarted"
+        );
+    }
+
+    #[test]
+    fn starting_a_job_with_no_login_session_waits_for_the_next_login() {
+        let scratch = ScratchLaunchAgentsDirectory::new("start-no-session");
+        let no_session =
+            RecordingLaunchctl { without_session: &["kickstart"], ..Default::default() };
+        assert_eq!(
+            agents(&scratch, &no_session).start_if_stopped(AGENT_LABEL).unwrap(),
+            Enabled::AtNextLogin
+        );
+        let refusing =
+            RecordingLaunchctl { loaded: true, failing: &["kickstart"], ..Default::default() };
+        let error = agents(&scratch, &refusing).start_if_stopped(AGENT_LABEL).unwrap_err();
+        assert!(
+            error.to_string().contains("(launchctl kickstart gui/501/"),
+            "(kickstart failure): expected the command named | received: {error}"
+        );
     }
 
     #[test]

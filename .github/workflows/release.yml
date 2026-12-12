@@ -11,6 +11,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/release.yml
+      - .github/scripts/macos-bundle.sh
       - docs/releases/**
       - about.toml
       - about.hbs
@@ -130,7 +131,9 @@ jobs:
       NAME: chaveiro-${{ needs.version.outputs.version }}-${{ matrix.target }}
       VERSION: ${{ needs.version.outputs.version }}
       TARGET: ${{ matrix.target }}
-      BINARIES: chaveiro chaveiro-agent chaveiro-gui chaveiro-prompt chaveiro-wsl
+      # The WSL relay and listener serve Windows and Linux; macOS ships the other four, in an
+      # app bundle.
+      BINARIES: ${{ contains(matrix.target, 'apple-darwin') && 'chaveiro chaveiro-agent chaveiro-gui chaveiro-prompt' || 'chaveiro chaveiro-agent chaveiro-gui chaveiro-prompt chaveiro-wsl' }}
       EXE: ${{ contains(matrix.target, 'windows') && '.exe' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -181,14 +184,21 @@ jobs:
         run: |
           staging="$RUNNER_TEMP/package/$NAME"
           mkdir -p "$staging" dist
-          for binary in $BINARIES; do
-            cp "target/$TARGET/release/$binary$EXE" "$staging/"
-          done
+          if [[ "$TARGET" == *apple-darwin ]]; then
+            # The programs ship in Chaveiro.app, ad-hoc signed, with every program in
+            # Contents/MacOS where the agent looks for the dialog and the window.
+            .github/scripts/macos-bundle.sh "target/$TARGET/release" "$VERSION" "$staging"
+          else
+            for binary in $BINARIES; do
+              cp "target/$TARGET/release/$binary$EXE" "$staging/"
+            done
+          fi
           cp LICENSE README.md "$RUNNER_TEMP/notices/THIRD-PARTY-LICENSES.txt" "$staging/"
           if [[ "$TARGET" == *windows* ]]; then
             (cd "$RUNNER_TEMP/package" && 7z a -tzip -bso0 "$GITHUB_WORKSPACE/dist/$NAME.zip" "$NAME")
           else
-            chmod 0755 "$staging"/chaveiro*
+            find "$staging" -type f -name 'chaveiro*' -exec chmod 0755 {} +
+            find "$staging" -type d -exec chmod 0755 {} +
             chmod 0644 "$staging/LICENSE" "$staging/README.md" "$staging/THIRD-PARTY-LICENSES.txt"
             # macOS's own tar is bsdtar, which cannot sort members; GNU tar (gtar) can, and
             # leaves out the AppleDouble `._` files bsdtar adds.
@@ -215,7 +225,13 @@ jobs:
             tar -xzf "dist/$NAME.tar.gz" -C "$smoke"
           fi
           expected="LICENSE README.md THIRD-PARTY-LICENSES.txt"
-          for binary in $BINARIES; do expected="$expected $binary$EXE"; done
+          programs="$smoke/$NAME"
+          if [[ "$TARGET" == *apple-darwin ]]; then
+            expected="$expected Chaveiro.app"
+            programs="$programs/Chaveiro.app/Contents/MacOS"
+          else
+            for binary in $BINARIES; do expected="$expected $binary$EXE"; done
+          fi
           # BSD paste (macOS) wants the "-" for standard input that GNU paste implies.
           expected=$(tr ' ' '\n' <<< "$expected" | sort | paste -s -d ' ' -)
           received=$(ls -A "$smoke/$NAME" | sort | paste -s -d ' ' -)
@@ -223,8 +239,26 @@ jobs:
             echo "::error::(archive contents): expected $expected | received: $received"
             exit 1
           fi
+          if [[ "$TARGET" == *apple-darwin ]]; then
+            # The bundle as unpacked: a valid property list that keeps the programs out of the
+            # Dock, the programs the agent starts beside it, and a seal that survived the tar.
+            app="$smoke/$NAME/Chaveiro.app"
+            plutil -lint "$app/Contents/Info.plist"
+            ui_element=$(plutil -extract LSUIElement raw "$app/Contents/Info.plist")
+            if [[ "$ui_element" != true ]]; then
+              echo "::error::(Info.plist LSUIElement): expected true | received: $ui_element"
+              exit 1
+            fi
+            received=$(ls -A "$programs" | sort | paste -s -d ' ' -)
+            expected=$(tr ' ' '\n' <<< "$BINARIES" | sort | paste -s -d ' ' -)
+            if [[ "$received" != "$expected" ]]; then
+              echo "::error::(Contents/MacOS): expected $expected | received: $received"
+              exit 1
+            fi
+            codesign --verify --strict --verbose=2 "$app"
+          fi
           for binary in $BINARIES; do
-            program="$smoke/$NAME/$binary$EXE"
+            program="$programs/$binary$EXE"
             if [[ "$TARGET" == *linux* ]]; then
               missing=$(ldd "$program" | grep 'not found' || true)
               if [[ -n "$missing" ]]; then

@@ -146,6 +146,102 @@ jobs:
           tool: cargo-nextest
       - run: cargo nextest run ${{ matrix.group.packages }} --locked --profile ci --release
 
+  # Chaveiro.app as the release workflow assembles it, from debug builds: a property list
+  # that `plutil` accepts, programs the agent finds beside itself, and a CLI that finds its
+  # agent through a link on the PATH. The checks that cannot be a unit test need a Mac.
+  macos-bundle:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Also drops the image's own toolchains, which would otherwise key the cache.
+      - run: .github/scripts/prune-rust-toolchains.sh
+        shell: bash
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build the programs
+        run: cargo build --locked -p chaveiro -p chaveiro-agent -p chaveiro-gui -p chaveiro-prompt
+      - name: Assemble and check the bundle
+        run: |
+          set -euo pipefail
+          # The workspace version: the first `version =` line of Cargo.toml.
+          version=$(awk -F'"' '/^version = /{ print $2; exit }' Cargo.toml)
+          scratch=$(mktemp -d)
+          .github/scripts/macos-bundle.sh target/debug "$version" "$scratch"
+          app="$scratch/Chaveiro.app"
+          plutil -lint "$app/Contents/Info.plist"
+          ui_element=$(plutil -extract LSUIElement raw "$app/Contents/Info.plist")
+          identifier=$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")
+          bundle_version=$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")
+          echo "LSUIElement=$ui_element CFBundleIdentifier=$identifier CFBundleShortVersionString=$bundle_version"
+          [[ "$ui_element" == true ]] || { echo "::error::(LSUIElement): expected true | received: $ui_element"; exit 1; }
+          [[ "$identifier" == io.github.juliopolycarpo.chaveiro ]] || { echo "::error::(CFBundleIdentifier): expected io.github.juliopolycarpo.chaveiro | received: $identifier"; exit 1; }
+          [[ "$bundle_version" == "$version" ]] || { echo "::error::(CFBundleShortVersionString): expected $version | received: $bundle_version"; exit 1; }
+          codesign --verify --strict --verbose=2 "$app"
+          signature=$(codesign --display --verbose=2 "$app" 2>&1 | sed -n 's/^Signature=//p')
+          [[ "$signature" == adhoc ]] || { echo "::error::(bundle signature): expected adhoc | received: $signature"; exit 1; }
+
+          # The agent finds the dialog and the window beside itself, which inside the bundle
+          # is Contents/MacOS. `--check` names the programs it found when their directory
+          # is one the user can write, as this one is. A scratch HOME keeps it away from
+          # the runner's own configuration.
+          home="$scratch/home"
+          mkdir -p "$home"
+          report=$(HOME="$home" "$app/Contents/MacOS/chaveiro-agent" --check || true)
+          echo "$report"
+          for helper in chaveiro-prompt chaveiro-gui; do
+            if ! grep -q "Contents/MacOS can be written by your programs.*$helper" <<< "$report"; then
+              echo "::error::(chaveiro-agent --check from the bundle): expected $helper found in Contents/MacOS | received: $report"
+              exit 1
+            fi
+          done
+
+          # `chaveiro` linked into a bin directory finds the agent of the bundle, not one
+          # beside the link: a registration for another program is reported against it.
+          # The property list is written by hand, so nothing is loaded into launchd; the
+          # status reads launchd's disabled list and changes nothing.
+          mkdir -p "$scratch/bin" "$home/Library/LaunchAgents"
+          ln -s "$app/Contents/MacOS/chaveiro" "$scratch/bin/chaveiro"
+          cat > "$home/Library/LaunchAgents/io.github.juliopolycarpo.chaveiro.agent.plist" << PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <plist version="1.0">
+          <dict>
+          	<key>ProgramArguments</key>
+          	<array>
+          		<string>/opt/elsewhere/chaveiro-agent</string>
+          	</array>
+          </dict>
+          </plist>
+          PLIST
+          status=$(HOME="$home" "$scratch/bin/chaveiro" autostart)
+          echo "$status"
+          if ! grep -q "not from .*Chaveiro.app/Contents/MacOS/chaveiro-agent" <<< "$status"; then
+            echo "::error::(chaveiro autostart through a link): expected the bundle's chaveiro-agent named | received: $status"
+            exit 1
+          fi
+      # Intel builds carry no signature of their own, where the linker signs Apple silicon
+      # ones, and the bundle signing once failed on them only. Four small programs for
+      # x86_64 stand in for the real ones: only their signing is in question.
+      - name: Assemble the bundle from unsigned Intel programs
+        run: |
+          set -euo pipefail
+          rustup target add x86_64-apple-darwin
+          scratch=$(mktemp -d)
+          mkdir "$scratch/programs"
+          echo 'fn main() {}' > "$scratch/stub.rs"
+          for program in chaveiro chaveiro-agent chaveiro-gui chaveiro-prompt; do
+            rustc --target x86_64-apple-darwin -o "$scratch/programs/$program" "$scratch/stub.rs"
+          done
+          # Captured first: with pipefail, `grep -q` ending the pipe early fails it.
+          signature=$(codesign --display "$scratch/programs/chaveiro" 2>&1 || true)
+          if [[ "$signature" != *"not signed at all"* ]]; then
+            echo "::error::(unsigned stand-in): expected an x86_64 program without a signature | received: $signature"
+            exit 1
+          fi
+          .github/scripts/macos-bundle.sh "$scratch/programs" 0.1.0 "$scratch/out"
+          codesign --verify --strict --verbose=2 "$scratch/out/Chaveiro.app"
+
   deny:
     runs-on: ubuntu-latest
     timeout-minutes: 10

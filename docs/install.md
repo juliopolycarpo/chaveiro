@@ -16,16 +16,21 @@ below use `<version>` for the number of the release you download.
 | macOS, Apple silicon | `chaveiro-<version>-aarch64-apple-darwin.tar.gz` |
 | macOS, Intel | `chaveiro-<version>-x86_64-apple-darwin.tar.gz` |
 
-The macOS archives are experimental. The code builds and its tests pass on macOS in CI, and
-the archives hold the same five programs, but they are plain binaries: not bundled, not
-signed or notarized (see [macOS: Gatekeeper](#macos-gatekeeper)). Start at login is a
-plain LaunchAgent rather than a registration through `SMAppService`, which waits for a
-signed app bundle. The window, the dialog and start at login have not been run under a
-real macOS login session in daily use. The Intel build is cross-compiled and its programs
-are not run in CI. If anything misbehaves, build from source with `cargo build --release`.
+The macOS archives are experimental. The code builds and its tests pass on macOS in CI,
+and the archives hold the programs in an app bundle, `Chaveiro.app`, signed ad hoc: that
+seals the bundle against damage and names no developer, so it is neither Developer ID
+signed nor notarized (see [macOS: Gatekeeper](#macos-gatekeeper)). Start at login is a
+plain LaunchAgent rather than a registration through `SMAppService`, which needs a
+Developer ID signed bundle. The window, the dialog and start at login have not been run
+under a real macOS login session in daily use. The Intel build is cross-compiled and its
+programs are not run in CI. If anything misbehaves, build from source with `cargo build
+--release`.
 
 Each archive holds one directory with the five programs, `LICENSE`, `README.md` and
-`THIRD-PARTY-LICENSES.txt`, the licences of the libraries built into them:
+`THIRD-PARTY-LICENSES.txt`, the licences of the libraries built into them. The macOS
+archives hold `Chaveiro.app` in place of the programs, with all but `chaveiro-wsl` in
+`Chaveiro.app/Contents/MacOS`: the relay serves Windows and Linux only. The bundle has
+`LSUIElement` set, so its programs show no Dock icon.
 
 | Program | What it is |
 | --- | --- |
@@ -72,11 +77,11 @@ Unblock-File chaveiro-<version>-x86_64-pc-windows-msvc.zip
 
 ### macOS: Gatekeeper
 
-The programs are not signed or notarized, so Gatekeeper blocks a downloaded one on its
-first start. A browser marks its downloads with the `com.apple.quarantine` attribute; `gh
-release download` does not, and an archive fetched that way needs none of this. After the
-checks above, either clear the mark on the archive before unpacking it, so the programs do
-not inherit it:
+The bundle is signed ad hoc, not with a Developer ID, and is not notarized, so Gatekeeper
+blocks a downloaded copy on its first start. A browser marks its downloads with the
+`com.apple.quarantine` attribute; `gh release download` does not, and an archive fetched
+that way needs none of this. After the checks above, either clear the mark on the archive
+before unpacking it, so the programs do not inherit it:
 
 ```sh
 xattr -d com.apple.quarantine chaveiro-<version>-aarch64-apple-darwin.tar.gz
@@ -89,9 +94,9 @@ choose Open.
 
 ## Put the programs in place
 
-Keep the five programs together in one directory: the agent starts the dialog and the
+Keep the programs together in one directory: the agent starts the dialog and the
 window from its own directory, and `chaveiro autostart` registers the agent found beside
-`chaveiro`.
+`chaveiro`. On macOS that directory is `Chaveiro.app/Contents/MacOS`.
 
 On Linux, `~/.local/bin` is on the `PATH` of most distributions:
 
@@ -106,8 +111,22 @@ yours is one. For an install that is closed on Linux, put the programs in a dire
 owned by root, with the two helpers executable but not readable by you; see
 [Installing the programs where you cannot read them](security.md#installing-the-programs-where-you-cannot-read-them).
 
-On macOS, the same with the macOS archive, in a directory on your `PATH` such as
-`~/.local/bin` (create it first if needed).
+On macOS, move `Chaveiro.app` out of the unpacked archive to `/Applications`, or to
+`~/Applications`, and link the command into a directory on your `PATH` such as
+`~/.local/bin` (create it first if needed):
+
+```sh
+tar -xzf chaveiro-<version>-aarch64-apple-darwin.tar.gz
+sudo mv chaveiro-<version>-aarch64-apple-darwin/Chaveiro.app /Applications/
+mkdir -p ~/.local/bin
+ln -s /Applications/Chaveiro.app/Contents/MacOS/chaveiro ~/.local/bin/chaveiro
+```
+
+Link `chaveiro` only. The agent and the programs it starts stay in the bundle, and the
+command finds them through the link: it follows the link to the bundle before it looks
+for the agent beside itself. Start the agent from the bundle too, as `chaveiro autostart
+enable` does, and not from a copy elsewhere: it starts the dialog and the window from
+its own directory. The bundle's main program is the window, `chaveiro-gui`.
 
 On Windows, a directory of your own such as `%LOCALAPPDATA%\Programs\chaveiro`, added to
 your user `PATH`:
@@ -196,9 +215,11 @@ chaveiro autostart enable
 
 It registers the agent beside `chaveiro`: a systemd user unit on Linux, a LaunchAgent in
 `~/Library/LaunchAgents` on macOS, a `Run` entry under the current user on Windows. Run it
-again after moving the programs. On macOS, clear the quarantine mark first (see
-[macOS: Gatekeeper](#macos-gatekeeper)): nobody is there to choose Open Anyway when launchd
-starts the agent at login.
+again after moving the programs. On macOS, the LaunchAgent runs the agent inside
+`Chaveiro.app` when you run `chaveiro` from the bundle, directly or through the link above.
+Clear the quarantine mark first (see [macOS: Gatekeeper](#macos-gatekeeper)): nobody is
+there to choose Open Anyway when launchd starts the agent at login. Run `enable` again
+after moving `Chaveiro.app`.
 [Starting at login](command-line.md#starting-at-login) has the details.
 
 For WSL, put the Linux `chaveiro-wsl` on the `PATH` inside the distribution and run

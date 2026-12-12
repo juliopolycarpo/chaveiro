@@ -264,7 +264,8 @@ Some copies remain out of reach:
   an access list that keeps your other programs from reading its memory, and it is left out
   of crash reports. These slow a same-user attacker down; they do not stop one with
   administrator rights.
-- macOS (built and tested in CI, not packaged): the agent identifies its peer with
+- macOS (built and tested in CI, packaged as an app bundle signed ad hoc only): the agent
+  identifies its peer with
   `getpeereid`, `LOCAL_PEERPID` and the peer's audit token (`LOCAL_PEERTOKEN`), and refuses
   a peer whose token names another process id or user than the other two. It pins the peer
   by the token's pid-version, which every fork and exec advances, and compares it with the

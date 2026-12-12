@@ -154,16 +154,15 @@ The pictures show the sample data in `crates/chaveiro-gui/fixtures` and
 | Password manager window: vault items, new and edited items, SSH keys, clipboard clearing | X11, XWayland | yes |
 
 **macOS** is experimental: it builds and passes the test suite in CI, and the release workflow
-builds unsigned archives for Apple silicon and Intel, but there is no app bundle or signed
-binary.
+builds archives for Apple silicon and Intel with the programs in an app bundle, `Chaveiro.app`,
+signed ad hoc only.
 What runs there today: the agent and its dialog, the command, and the window, with peer
 identification pinned by the audit token (`LOCAL_PEERTOKEN`, `getpeereid`,
 `proc_pidinfo`), the vault's API key and refresh token in the login Keychain, `PT_DENY_ATTACH` and `mlock`, and
 locking on sleep, on switching users and on a screen lock (the last through an
 undocumented system notification), and start at login as a LaunchAgent in
-`~/Library/LaunchAgents`. Not yet: the app bundle, registration through `SMAppService`, and
-Developer ID signing with notarization. It has only run on CI runners so far, not on a Mac in
-daily use.
+`~/Library/LaunchAgents`. Not yet: registration through `SMAppService`, and Developer ID
+signing with notarization. It has only run on CI runners so far, not on a Mac in daily use.
 
 The vault client is tested against Vaultwarden. Logins use the master password, with an
 authenticator or emailed code as the second step.

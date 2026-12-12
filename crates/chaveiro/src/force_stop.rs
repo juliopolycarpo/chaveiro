@@ -119,8 +119,9 @@ pub enum Reach<P> {
 pub enum StopProgress<P> {
     /// The connection; nothing follows unless it is [`Reach::Held`].
     Reached(Reach<P>),
-    /// The agent's answer to the stop request, or why there is none.
-    Answered(Result<Response, String>),
+    /// The agent's answer to the stop request, or why there is none. Boxed: a [`Response`]
+    /// is large next to the other variant.
+    Answered(Box<Result<Response, String>>),
 }
 
 /// The agent as a forced stop sees it: the real one through [`ControlChannelAccess`], or a
@@ -206,7 +207,7 @@ pub fn force_stop<A: AgentAccess>(
                                 received: one before the process was held"
                         .to_owned());
                 };
-                return match answer {
+                return match *answer {
                     Ok(Response::Stopping) => {
                         if process.wait_for_exit(waits.exit_after_stopping).map_err(|error| {
                             format!(
@@ -407,7 +408,7 @@ fn converse(control: &Endpoint, progress: &mpsc::Sender<StopProgress<EndableProc
         return;
     }
     let answer = Client::new(stream).call(&Request::Stop).map_err(|error| error.to_string());
-    let _ = progress.send(StopProgress::Answered(answer));
+    let _ = progress.send(StopProgress::Answered(Box::new(answer)));
 }
 
 impl AgentAccess for ControlChannelAccess {
@@ -528,7 +529,7 @@ mod tests {
             .named(Some("notepad.exe"));
         let access = ScriptedAgentAccess::new(vec![
             held(&stays),
-            StopProgress::Answered(Ok(Response::Stopping)),
+            StopProgress::Answered(Box::new(Ok(Response::Stopping))),
         ]);
         assert!(force_stop(&access, &TEST_WAITS).unwrap_err().ends_with("Nothing was ended."));
         assert_eq!(stays.calls(), ["wait 300ms"]);
@@ -540,7 +541,9 @@ mod tests {
             RecordingAgentProcess::new(4244, false, Ok(Ending::Terminated)).named(None);
         let access = ScriptedAgentAccess::new(vec![
             held(&unreadable),
-            StopProgress::Answered(Err("(control response): connection closed".to_owned())),
+            StopProgress::Answered(Box::new(Err(
+                "(control response): connection closed".to_owned()
+            ))),
         ]);
         assert_eq!(
             force_stop(&access, &TEST_WAITS).unwrap_err(),
@@ -620,7 +623,7 @@ mod tests {
         let agent = RecordingAgentProcess::new(41, true, Ok(Ending::Terminated));
         let access = ScriptedAgentAccess::new(vec![
             held(&agent),
-            StopProgress::Answered(Ok(Response::Stopping)),
+            StopProgress::Answered(Box::new(Ok(Response::Stopping))),
         ]);
 
         let outcome = force_stop(&access, &TEST_WAITS).unwrap();
@@ -638,7 +641,7 @@ mod tests {
         let agent = RecordingAgentProcess::new(42, false, Ok(Ending::Terminated));
         let access = ScriptedAgentAccess::new(vec![
             held(&agent),
-            StopProgress::Answered(Ok(Response::Stopping)),
+            StopProgress::Answered(Box::new(Ok(Response::Stopping))),
         ]);
 
         let outcome = force_stop(&access, &TEST_WAITS).unwrap();
@@ -686,7 +689,9 @@ mod tests {
         let agent = RecordingAgentProcess::new(44, false, Ok(Ending::AlreadyExited));
         let access = ScriptedAgentAccess::new(vec![
             held(&agent),
-            StopProgress::Answered(Err("(control response): connection closed".to_owned())),
+            StopProgress::Answered(Box::new(Err(
+                "(control response): connection closed".to_owned()
+            ))),
         ]);
 
         let outcome = force_stop(&access, &TEST_WAITS).unwrap();
@@ -851,7 +856,7 @@ Nothing was ended: the agent at \\.\pipe\chaveiro-test-control took no connectio
         assert_eq!(process.id(), std::process::id(), "(held process): expected this test");
         let answer = progress.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(
-            matches!(answer, StopProgress::Answered(Ok(Response::Stopping))),
+            matches!(&answer, StopProgress::Answered(answered) if matches!(**answered, Ok(Response::Stopping))),
             "(answer): expected stopping | received: {answer:?}"
         );
         server.join().unwrap();

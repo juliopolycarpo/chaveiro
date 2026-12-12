@@ -862,15 +862,23 @@ What it does not cover:
   - The agent never shows a provider's prompt: it has no window to put it in, and a prompt
     nobody answers would hold a request. A keyring that is still locked when the agent
     starts (autologin that does not unlock it, a closed KeePassXC database) leaves the
-    agent on the files until its next start, and `chaveiro status` says why.
+    agent on the files until its next start, and `chaveiro status` says why. The login the
+    vault stored in the keyring is out of reach meanwhile: `chaveiro vault`, the window
+    and a failed `vault sync` or write then say the keyring was not in use, and to unlock
+    it and restart the agent or to log in again, instead of saying the server wants a new
+    login. A login made on the files in the meantime clears that.
   - Files an earlier version wrote move into the collection when each is first read, as on
     macOS: the entry is added without overwriting one that is there, read back and
     compared, and only then is the file deleted; if any step fails the file stays and the
     error names the entry. An entry found in both places is read from the collection and
     the file is deleted, so a login made on the files while the keyring was locked gives
     way to the older one in the keyring. `chaveiro vault login` makes a new one.
-  - A collection that locks while the agent runs fails the calls that need it, with an
-    error that names the collection. The agent does not switch stores mid-run.
+  - A collection that locks while the agent runs fails the calls that need it. When the
+    provider is still there and would unlock it only with a prompt, the error names the
+    collection. When the provider itself stopped answering (a keyring manager that quit),
+    the error names the failing call and `org.freedesktop.secrets` instead:
+    `(secret service Locked): expected a reply from org.freedesktop.secrets | received: ...`
+    ending in `ServiceUnknown`. The agent does not switch stores mid-run.
   - The secrets cross the session bus unencrypted (the `plain` session algorithm), on a
     socket only you can open. The store protects the copy at rest, in backups and in
     dotfile syncs. It does not stop a program running as you while the collection is

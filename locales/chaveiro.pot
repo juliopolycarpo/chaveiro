@@ -581,12 +581,16 @@ msgid "{age} ago"
 msgstr ""
 
 #: crates/chaveiro/src/render.rs
-msgctxt "row label"
-msgid "sync"
+msgid "the keyring was not in use when the agent started, so its stored login was not read; unlock the keyring and restart the agent, or log in again"
 msgstr ""
 
 #: crates/chaveiro/src/render.rs
 msgid "the server wants a new login before it syncs again"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "row label"
+msgid "sync"
 msgstr ""
 
 #: crates/chaveiro/src/render.rs

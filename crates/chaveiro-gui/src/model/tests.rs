@@ -893,6 +893,44 @@ fn items_a_poll_could_not_read_show_why_and_are_asked_for_again_at_the_next_poll
     assert_eq!(effects, [Effect::Run(Job::FetchItems)], "(poll after the failure)");
 }
 
+/// A login the daemon wants because it could not read its tokens from the keyring is not
+/// the server's doing: the footer says so, and keeps the old words for a daemon that
+/// does not know of the keyring.
+#[test]
+fn the_footer_blames_the_keyring_and_not_the_server_when_the_daemon_says_so() {
+    let footer_with = |keyring_problem: Option<&str>| {
+        let (mut model, _, now) = new_model();
+        let Event::Polled { mut status, keys, .. } = poll_once(&fixture("vault")) else {
+            panic!("expected a poll")
+        };
+        if let Some(vault) = &mut status.vault {
+            vault.login_required = true;
+            vault.keyring_problem = keyring_problem.map(str::to_owned);
+        }
+        model.apply(Event::Polled { status, keys, items: None }, now);
+        model.view(now).footer.problems
+    };
+
+    let keyring = footer_with(Some("(secret service collection \"Login\"): locked"));
+    let (subject, words) = keyring.first().cloned().unwrap_or_default();
+    assert!(
+        subject == "vault"
+            && words.starts_with("The keyring was not in use when the agent started")
+            && !words.contains("server"),
+        "(footer with a keyring problem): expected the keyring named, not the server | \
+         received: {keyring:?}"
+    );
+    let server = footer_with(None);
+    assert_eq!(
+        server.first(),
+        Some(&(
+            "vault".to_owned(),
+            "The server wants a new login before it syncs again.".to_owned()
+        )),
+        "(footer without a keyring problem): expected the old words"
+    );
+}
+
 #[test]
 fn the_footer_lists_what_the_daemon_reports_as_not_working() {
     let (mut model, _, now) = new_model();

@@ -50,8 +50,8 @@ use chaveiro_vault::model::{
 use zeroize::Zeroizing;
 
 use super::commands::{
-    audit_outcome_of, judge_master_password, logged_out, not_answered, not_for_this_vault,
-    open_vault, vault_event,
+    audit_outcome_of, judge_master_password, keyring_advice, logged_out, not_answered,
+    not_for_this_vault, open_vault, vault_event,
 };
 use super::items::{Refusal, find_item, shown_name};
 use super::{EditableItem, PlannedWrite, VaultItem, VaultSshKey, VaultState, WriteError};
@@ -1032,7 +1032,14 @@ pub(crate) fn create_ssh_key(
     let written = match written {
         Ok(written) => written,
         Err(error) => {
-            let (reason, failure) = write_failure(operation, &vault.source, vault.kind, &error);
+            let keyring_problem = vault.service.keyring_problem();
+            let (reason, failure) = write_failure(
+                operation,
+                &vault.source,
+                vault.kind,
+                keyring_problem.as_deref(),
+                &error,
+            );
             state.audit.record(AuditEvent {
                 reason: Some(reason.to_owned()),
                 approval: Some(approval.to_owned()),
@@ -1526,8 +1533,14 @@ fn carry_out(
     let written = match written {
         Ok(written) => written,
         Err(error) => {
-            let (reason, failure) =
-                write_failure(wanted.operation(), &vault.source, vault.kind, &error);
+            let keyring_problem = vault.service.keyring_problem();
+            let (reason, failure) = write_failure(
+                wanted.operation(),
+                &vault.source,
+                vault.kind,
+                keyring_problem.as_deref(),
+                &error,
+            );
             state.audit.record(AuditEvent {
                 reason: Some(reason.to_owned()),
                 approval: Some(approval.to_owned()),
@@ -1890,14 +1903,28 @@ fn approve(
 
 /// The audit reason and the client's error for a write the server or the client refused.
 /// Each says what to do next, in the commands the source has: a database file has no
-/// `vault sync`, the agent follows the file by itself.
+/// `vault sync`, the agent follows the file by itself. `keyring_problem` is
+/// [`VaultService::keyring_problem`]: a login that is wanted while it is set is not the
+/// server's doing.
 fn write_failure(
     operation: &str,
     server: &str,
     kind: chaveiro_proto::VaultKind,
+    keyring_problem: Option<&str>,
     error: &WriteError,
 ) -> (&'static str, ControlError) {
     let failed = |message: String| ControlError::new(ErrorCode::Failed, message);
+    // The server asked for nothing: the keyring that may hold the session was not in use.
+    if let (WriteError::LoginRequired(reason), Some(problem)) = (error, keyring_problem) {
+        return (
+            "keyring-unavailable",
+            failed(format!(
+                "({operation}): expected a stored session | received: {reason}; {}, then run \
+                 the command again",
+                keyring_advice(problem)
+            )),
+        );
+    }
     let is_file = kind == chaveiro_proto::VaultKind::Keepass;
     match error {
         WriteError::Conflict(reason) if is_file => (
@@ -2704,6 +2731,7 @@ mod tests {
                 "vault edit",
                 "https://vault.example.com",
                 chaveiro_proto::VaultKind::Bitwarden,
+                None,
                 &error,
             );
             assert_eq!(got, reason);
@@ -2718,6 +2746,48 @@ mod tests {
         }
     }
 
+    /// A login the keyring may be keeping is not the server's doing: the failure says the
+    /// keyring was not in use, and the audit reason tells it apart from an ended session.
+    #[test]
+    fn a_write_that_needs_a_login_the_keyring_may_hold_does_not_blame_the_server() {
+        let problem =
+            "(secret service collection \"Login\"): expected it unlocked | received: locked";
+        let (reason, failure) = write_failure(
+            "vault edit",
+            "https://vault.example.com",
+            chaveiro_proto::VaultKind::Bitwarden,
+            Some(problem),
+            &WriteError::LoginRequired("no stored session".into()),
+        );
+        assert_eq!(reason, "keyring-unavailable");
+        for wanted in [
+            "(vault edit): expected a stored session | received: no stored session;",
+            problem,
+            "unlock the keyring and restart the agent",
+            "`chaveiro vault login` starts a new session",
+        ] {
+            assert!(
+                failure.message.contains(wanted),
+                "(failure with a keyring problem): expected {wanted:?} | received: {}",
+                failure.message
+            );
+        }
+        assert!(
+            !failure.message.contains("accepts"),
+            "(failure with a keyring problem): expected no mention of the server accepting | received: {}",
+            failure.message
+        );
+        // Another failure keeps its words whatever the keyring did.
+        let (reason, _) = write_failure(
+            "vault edit",
+            "https://vault.example.com",
+            chaveiro_proto::VaultKind::Bitwarden,
+            Some(problem),
+            &WriteError::Conflict("(item x): newer".into()),
+        );
+        assert_eq!(reason, "conflict");
+    }
+
     /// A database file has no `vault sync`: the advice names what the file does have.
     #[test]
     fn a_database_files_write_failures_do_not_send_the_user_to_a_sync_it_lacks() {
@@ -2730,6 +2800,7 @@ mod tests {
                 "vault edit",
                 "~/work.kdbx",
                 chaveiro_proto::VaultKind::Keepass,
+                None,
                 &error,
             );
             assert!(

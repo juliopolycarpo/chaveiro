@@ -1706,6 +1706,7 @@ mod tests {
                 clipboard_clear_seconds: Some(30),
                 login_method: Some(VaultLoginMethod::Password),
                 warnings: Vec::new(),
+                keyring_problem: None,
             }
         );
         assert_eq!(vault_key_gate(&mut control), (SshKeyState::Locked, "confirm".to_owned()));
@@ -1935,6 +1936,45 @@ mod tests {
         assert_eq!(
             logged_out.message,
             "(vault https://vault.example.com): expected a logged-in account to sync | received: logged out"
+        );
+    }
+
+    /// The agent fell back to files because the keyring was locked, so the session the
+    /// account holds is out of reach: the status and the sync say the keyring, not the
+    /// server, until a login.
+    #[test]
+    fn a_login_wanted_for_a_locked_keyring_is_reported_as_such() {
+        const PROBLEM: &str = "(secret service collection \"Login\"): expected it unlocked | \
+                               received: locked, and the provider would unlock it only with a \
+                               prompt";
+        let sandbox = Sandbox::new("control-vault-keyring-problem", &vault_config());
+        let account = FakeVaultAccount::locked().with_login_required();
+        let server = account.server();
+        server.fail_syncs_with(Some(SyncError::LoginRequired("no stored session".into())));
+        let script = format!("secret:{MASTER_PASSWORD},secret:{MASTER_PASSWORD}");
+        let daemon = start_with_vault(&sandbox, &script, account);
+        daemon.state().vault.as_ref().unwrap().service.note_keyring_problem(Some(PROBLEM.into()));
+        let mut control = sandbox.control();
+
+        let status = vault_of(control.call(&Request::VaultStatus));
+        assert_eq!(
+            (status.login_required, status.keyring_problem.as_deref()),
+            (true, Some(PROBLEM)),
+            "(status of an account that needs a login with the keyring passed over)"
+        );
+        vault_of(control.call(&Request::VaultUnlock));
+        let sync = refusal(control.call(&Request::VaultSync)).message;
+        assert!(
+            sync.contains("unlock the keyring and restart the agent") && sync.contains(PROBLEM),
+            "(vault sync): expected the keyring named, not the server | received: {sync}"
+        );
+
+        control.call(&login_as("ana@example.com")).unwrap();
+        let status = vault_of(control.call(&Request::VaultStatus));
+        assert_eq!(
+            (status.login_required, status.keyring_problem),
+            (false, None),
+            "(status after a login): expected the keyring problem gone"
         );
     }
 

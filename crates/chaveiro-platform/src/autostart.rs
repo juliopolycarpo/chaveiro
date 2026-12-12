@@ -4,10 +4,11 @@
 //!
 //! - Linux: a systemd user unit, `~/.config/systemd/user/chaveiro-agent.service`, enabled
 //!   and started with `systemctl --user`.
-//! - macOS: a LaunchAgent,
+//! - macOS: from a Developer ID signed `Chaveiro.app` on macOS 13 or later, a login item
+//!   registered with `SMAppService`, which the user allows in
+//!   System Settings > General > Login Items. Otherwise a LaunchAgent,
 //!   `~/Library/LaunchAgents/io.github.juliopolycarpo.chaveiro.agent.plist`, loaded into
-//!   the login session with `launchctl bootstrap`. `SMAppService` replaces it once the
-//!   programs ship in a signed app bundle.
+//!   the login session with `launchctl bootstrap`.
 //! - Windows: the value `chaveiro-agent` under the per-user `Run` key, which needs no
 //!   elevation. Enabling also starts the agent now, detached and without a window.
 //! - Other systems: [`io::ErrorKind::Unsupported`].
@@ -24,6 +25,11 @@ use std::path::{Path, PathBuf};
 mod launch_agent;
 #[cfg(windows)]
 mod run_key;
+// The decisions are built under test everywhere; the system's side is in `smappservice`.
+#[cfg(any(target_os = "macos", test))]
+mod service_management;
+#[cfg(target_os = "macos")]
+mod smappservice;
 pub mod systemd;
 
 /// The name of the agent's systemd user unit.
@@ -64,6 +70,13 @@ pub enum AutostartState {
         /// The program the registration runs.
         program: PathBuf,
     },
+    /// macOS registered `program` through `SMAppService`, but the user has not allowed it in
+    /// System Settings > General > Login Items, or switched it off there. Nothing starts
+    /// the agent at login until they do.
+    NeedsApproval {
+        /// The program the registration runs once it is allowed.
+        program: PathBuf,
+    },
 }
 
 impl fmt::Display for AutostartState {
@@ -71,6 +84,9 @@ impl fmt::Display for AutostartState {
         match self {
             Self::NotRegistered => f.write_str("not registered"),
             Self::Registered { program } => write!(f, "registered for {}", program.display()),
+            Self::NeedsApproval { program } => {
+                write!(f, "registered for {}, waiting for approval", program.display())
+            }
         }
     }
 }
@@ -83,6 +99,9 @@ pub enum Enabled {
     /// The agent starts at the next login, but there was no login session to start it in
     /// now: macOS over SSH with nobody logged in at the screen.
     AtNextLogin,
+    /// macOS registered the agent through `SMAppService`, and it starts at login only once
+    /// the user allows it in System Settings > General > Login Items.
+    NeedsApproval,
 }
 
 /// Whether the agent starts at login.
@@ -104,7 +123,7 @@ pub fn status() -> io::Result<AutostartState> {
     }
     #[cfg(target_os = "macos")]
     {
-        launch_agent::LaunchAgents::for_current_user()?.status(launch_agent::AGENT_LABEL)
+        macos_registrar()?.status(&running_executable())
     }
     #[cfg(windows)]
     {
@@ -135,8 +154,7 @@ pub fn enable(program: &Path) -> io::Result<Enabled> {
     #[cfg(target_os = "macos")]
     {
         // As on Linux, a running agent keeps running with its unlocked keys.
-        launch_agent::LaunchAgents::for_current_user()?
-            .install(&launch_agent::agent_launch_agent(program))
+        macos_registrar()?.enable(program)
     }
     #[cfg(windows)]
     {
@@ -164,7 +182,7 @@ pub fn disable() -> io::Result<bool> {
     }
     #[cfg(target_os = "macos")]
     {
-        launch_agent::LaunchAgents::for_current_user()?.remove(launch_agent::AGENT_LABEL)
+        macos_registrar()?.disable(&running_executable())
     }
     #[cfg(windows)]
     {
@@ -174,6 +192,51 @@ pub fn disable() -> io::Result<bool> {
     {
         Err(unsupported())
     }
+}
+
+/// An installed `Chaveiro.app` that may hold a login item this program cannot see or change,
+/// on macOS when the running program is outside every app bundle: `SMAppService` answers
+/// only for the bundle of the program that asks, so `status` reads nothing of what the app
+/// registered, `disable` cannot remove it and `enable` would add a LaunchAgent beside it.
+/// `None` on other systems, and for a program inside a bundle.
+#[must_use]
+pub fn bundle_beyond_reach() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Applications"));
+        let roots: Vec<PathBuf> =
+            std::iter::once(PathBuf::from("/Applications")).chain(home).collect();
+        service_management::bundle_beyond_reach(&running_executable(), &roots)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// The macOS registration of this user: `SMAppService` from a Developer ID signed bundle,
+/// the LaunchAgent otherwise (see `service_management`).
+#[cfg(target_os = "macos")]
+fn macos_registrar() -> io::Result<
+    service_management::Registrar<
+        smappservice::SystemServiceManagement,
+        smappservice::SystemCodeSigning,
+        launch_agent::SystemLaunchctl,
+    >,
+> {
+    Ok(service_management::Registrar::new(
+        smappservice::SystemServiceManagement,
+        smappservice::SystemCodeSigning,
+        launch_agent::LaunchAgents::for_current_user()?,
+    ))
+}
+
+/// The running program with symlinks resolved, so a link such as `~/.local/bin/chaveiro`
+/// into `Chaveiro.app` still says which bundle it belongs to. An empty path when it cannot
+/// be named, which belongs to no bundle.
+#[cfg(target_os = "macos")]
+fn running_executable() -> PathBuf {
+    std::env::current_exe().and_then(std::fs::canonicalize).unwrap_or_default()
 }
 
 #[cfg(any(not(any(target_os = "linux", target_os = "macos", windows)), test))]
@@ -196,6 +259,8 @@ mod tests {
         assert_eq!(AutostartState::NotRegistered.to_string(), "not registered");
         let registered = AutostartState::Registered { program: PathBuf::from("agent") };
         assert_eq!(registered.to_string(), "registered for agent");
+        let waiting = AutostartState::NeedsApproval { program: PathBuf::from("agent") };
+        assert_eq!(waiting.to_string(), "registered for agent, waiting for approval");
     }
 
     #[test]

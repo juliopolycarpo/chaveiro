@@ -155,15 +155,18 @@ The pictures show the sample data in `crates/chaveiro-gui/fixtures` and
 | Password manager window: vault items, new and edited items, SSH keys, clipboard clearing | X11, XWayland | yes |
 
 **macOS** is experimental: it builds and passes the test suite in CI, and the release workflow
-builds archives for Apple silicon and Intel with the programs in an app bundle, `Chaveiro.app`,
-signed ad hoc only.
+builds archives and a disk image for Apple silicon and Intel with the programs in an app bundle,
+`Chaveiro.app`, signed ad hoc, or with a Developer ID and notarized once the maintainer has
+added the account's secrets ([how](docs/macos-signing.md)).
 What runs there today: the agent and its dialog, the command, and the window, with peer
 identification pinned by the audit token (`LOCAL_PEERTOKEN`, `getpeereid`,
-`proc_pidinfo`), the vault's API key and refresh token in the login Keychain, `PT_DENY_ATTACH` and `mlock`, and
+`proc_pidinfo`), the vault's API key and refresh token in the login Keychain (the data
+protection keychain for a Developer ID build), `PT_DENY_ATTACH` and `mlock`, and
 locking on sleep, on switching users and on a screen lock (the last through an
 undocumented system notification), and start at login as a LaunchAgent in
-`~/Library/LaunchAgents`. Not yet: registration through `SMAppService`, and Developer ID
-signing with notarization. It has only run on CI runners so far, not on a Mac in daily use.
+`~/Library/LaunchAgents` (`SMAppService`, from a Developer ID build). The Developer ID path
+is written and tested against fakes and a test certificate, and has not run on a Mac. It
+has only run on CI runners so far, not on a Mac in daily use.
 
 The vault client is tested against Vaultwarden. Logins use the master password, with an
 authenticator or emailed code as the second step.

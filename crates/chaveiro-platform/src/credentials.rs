@@ -4,8 +4,10 @@
 //! key and the refresh token.
 //!
 //! On Windows the secrets go to Credential Manager (`CredentialManagerStore`), which
-//! encrypts them with the user's logon credentials; on macOS to the login Keychain
-//! (`KeychainStore`), with the files of earlier versions moved over on first use. On Linux
+//! encrypts them with the user's logon credentials; on macOS to the Keychain
+//! (`KeychainStore`: the data protection keychain for a binary with the keychain access
+//! group entitlement, the login keychain for any other), with the files of earlier versions
+//! and login keychain items moved over on first use. On Linux
 //! they go to the default collection of the Secret Service (GNOME Keyring, KWallet,
 //! KeePassXC) when a provider answers on the session bus and the collection can be used
 //! without a prompt, with the files moved over the same way. Where none does (no session
@@ -35,6 +37,10 @@ use crate::paths::System;
 pub(crate) mod file;
 #[cfg(target_os = "macos")]
 mod keychain;
+// Which Keychain the secrets go to and how the older places move into it; the system calls
+// are in `keychain`, so every system tests the choice.
+#[cfg(any(target_os = "macos", test))]
+mod keychain_selection;
 // Built everywhere under test: its logic has no system calls, so Linux and Windows run it.
 #[cfg(any(
     target_os = "macos",
@@ -353,6 +359,11 @@ pub fn default_store(state_dir: &Path, namespace: &str) -> Box<dyn CredentialSto
 /// The files an earlier version wrote under `state_dir` move into the Keychain on macOS and
 /// into the Secret Service on Linux, one entry at a time, when each is first read.
 ///
+/// On macOS the Keychain is the data protection keychain when the running binary carries
+/// the `keychain-access-groups` entitlement (the Developer ID build), and the login keychain
+/// otherwise. Items an earlier version put in the login keychain move into the data
+/// protection keychain the same way the files do.
+///
 /// On Linux the Secret Service is used when, on the session bus, a provider answers for
 /// `org.freedesktop.secrets` and its `default` collection is unlocked or unlocks without
 /// a prompt. The agent never shows a provider's prompt: it has no window to put it in, and
@@ -386,12 +397,15 @@ pub fn select_store(state_dir: &Path, namespace: &str) -> SelectedStore {
     }
     #[cfg(target_os = "macos")]
     {
+        let kind = keychain_selection::choose_keychain(&keychain::RunningBinaryEntitlements);
         SelectedStore {
-            store: Box::new(migrating::MigratingStore::new(
+            store: keychain_selection::layered_store(
+                kind,
                 KeychainStore::in_namespace(namespace),
+                KeychainStore::data_protection_in_namespace(namespace),
                 FileCredentialStore::new(state_dir),
-            )),
-            description: "macOS login Keychain".to_owned(),
+            ),
+            description: kind.description().to_owned(),
             keyring_problem: None,
         }
     }

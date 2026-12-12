@@ -192,7 +192,8 @@ first unlock of a named key or the vault, nothing to check one with, a record th
 read or that fails its check, or a file you refused to load). A record that fails or is
 refused is also a `configuration` problem. An agent older than the field leaves it out.
 With a vault, the `secrets` row (`credential_store` in `status --json`) says where its
-tokens and API key are kept: Windows Credential Manager, the macOS login Keychain, a Secret
+tokens and API key are kept: Windows Credential Manager, the macOS login Keychain or, in
+a Developer ID build, the macOS data protection Keychain, a Secret
 Service collection on Linux, or the files under the state directory with the reason the
 Secret Service was not used. An agent older than the field leaves it out.
 
@@ -985,10 +986,24 @@ agent is not the one beside it. These commands work whether or not the agent run
   next login. The agent it registers is the one beside the `chaveiro` you run, with a link
   such as `~/.local/bin/chaveiro` followed to the real file first: from `Chaveiro.app`
   that is `Chaveiro.app/Contents/MacOS/chaveiro-agent` ([the bundle](install.md#put-the-programs-in-place)).
-  A plain LaunchAgent is used rather than `SMAppService`: that waits for a Developer ID
-  signed bundle (#48), and its approval in System Settings is a step CI cannot take.
-  The agent writes its own log to the file above, so the property list sets none. Start
-  at login has run only on CI runners so far, not on a Mac in daily use (#51).
+  From a Developer ID signed `Chaveiro.app` on macOS 13 or later, `enable` registers the
+  agent with `SMAppService` instead: a property list inside the bundle
+  (`Contents/Library/LaunchAgents/io.github.juliopolycarpo.chaveiro.bundled-agent.plist`)
+  that names the bundle's `chaveiro-agent`, and a switch under Chaveiro in System Settings >
+  General > Login Items. macOS does not start the agent until you turn it on:
+  `enable` and `chaveiro autostart` then say the agent needs approval there, and
+  `chaveiro autostart` reports it as starting at login once you have. `enable` removes a
+  LaunchAgent an earlier version wrote, after the registration took; `disable` removes
+  both. `enable` on a registration that already exists starts the agent if it is not
+  running, and leaves a running one alone. A bundle signed ad hoc, a build from source
+  and macOS 12 or earlier keep the LaunchAgent. macOS shows a registration only to the
+  app that made it, so a `chaveiro` outside the bundle (a build from source, a copy on the
+  `PATH` that is not a link into the app) cannot read or remove it: with
+  `Chaveiro.app` in `/Applications` or `~/Applications`, its `status`, `enable` and
+  `disable` output says so and names the `chaveiro` inside the app to run instead. The approval is a step CI cannot take, so this path has not run on a Mac
+  ([checklist](macos-signing.md)). The agent writes its own log to the file above, so the
+  property list sets none. Start at login has run only on CI runners so far, not on a Mac
+  in daily use (#51).
 - **Windows:** the value `chaveiro-agent` under
   `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`. No administrator
   rights are needed.

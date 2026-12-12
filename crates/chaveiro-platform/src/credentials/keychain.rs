@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! macOS: generic passwords in the user's login Keychain, through the Security framework.
+//! macOS: generic passwords in the user's login Keychain, or in the data protection
+//! keychain for a binary that carries the keychain access group entitlement, through the
+//! Security framework.
 //!
 //! The calls are `SecItemAdd`, `SecItemCopyMatching`, `SecItemUpdate` and `SecItemDelete`
 //! on `kSecClassGenericPassword` items, with the dictionaries they take built from
@@ -18,6 +20,7 @@ use std::ptr;
 use chaveiro_core::secret::SecretBytes;
 use zeroize::Zeroize;
 
+use super::keychain_selection::{KeychainEntitlements, KeychainKind};
 use super::migrating::MigrationTarget;
 use super::{
     CredentialStore, LEGACY_NAMESPACE, MAX_SECRET_LENGTH, validate_name, validate_secret_length,
@@ -95,6 +98,7 @@ unsafe extern "C" {
     static kSecAttrAccessible: CFStringRef;
     static kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly: CFStringRef;
     static kSecAttrSynchronizable: CFStringRef;
+    static kSecUseDataProtectionKeychain: CFStringRef;
     static kSecValueData: CFStringRef;
     static kSecReturnData: CFStringRef;
     static kSecMatchLimit: CFStringRef;
@@ -105,6 +109,12 @@ unsafe extern "C" {
     fn SecItemUpdate(query: CFDictionaryRef, attributes_to_update: CFDictionaryRef) -> OSStatus;
     fn SecItemDelete(query: CFDictionaryRef) -> OSStatus;
     fn SecCopyErrorMessageString(status: OSStatus, reserved: *mut c_void) -> CFStringRef;
+    fn SecTaskCreateFromSelf(allocator: CFAllocatorRef) -> CFTypeRef;
+    fn SecTaskCopyValueForEntitlement(
+        task: CFTypeRef,
+        entitlement: CFStringRef,
+        error: *mut CFTypeRef,
+    ) -> CFTypeRef;
 }
 
 /// A CoreFoundation object this code owns one reference to, released on drop.
@@ -274,22 +284,56 @@ fn status_error(call: &str, entry: &str, status: OSStatus) -> io::Error {
     )
 }
 
-/// Secrets as generic passwords in the user's login Keychain: service `chaveiro` (or the
+/// The entitlements of this process, read from its own code signature by the system.
+///
+/// The `keychain-access-groups` entitlement is restricted: the system kills a process that
+/// claims it without a provisioning profile that grants it, so a process that has it was
+/// let in and the data protection keychain is open to it. Only a binary from the Developer ID
+/// build can carry it; this cannot be exercised on CI (see the `docs/security.md` note on
+/// the Keychain).
+pub(super) struct RunningBinaryEntitlements;
+
+impl KeychainEntitlements for RunningBinaryEntitlements {
+    fn grants_keychain_access_groups(&self) -> bool {
+        let Ok(entitlement) = cf_string("keychain-access-groups") else {
+            return false;
+        };
+        // SAFETY: a null allocator is the default one; the result follows the Create rule
+        // and is null when the system cannot make a task for this process.
+        let task = unsafe { SecTaskCreateFromSelf(ptr::null()) };
+        let Ok(task) = Owned::new(task, "SecTaskCreateFromSelf") else {
+            return false;
+        };
+        // SAFETY: `task` and `entitlement` are valid for the call; a null error slot says
+        // the reason for a missing value is not wanted. The result follows the Copy rule and
+        // is null when the entitlement is absent.
+        let value =
+            unsafe { SecTaskCopyValueForEntitlement(task.0, entitlement.0, ptr::null_mut()) };
+        // Any value counts: the entitlement is an array of group names, and the system
+        // refused to start a process whose claim no profile backs.
+        Owned::new(value, "SecTaskCopyValueForEntitlement").is_ok()
+    }
+}
+
+/// Secrets as generic passwords in a Keychain: service `chaveiro` (or the
 /// namespace of an instance that moved its directories, see [`namespace`](super::namespace))
 /// and the entry name as the account.
 ///
 /// Items ask for `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` and are marked not
-/// synchronizable. The accessibility class states intent only: the login keychain ignores
-/// it, and only the data protection keychain (`kSecUseDataProtectionKeychain`) honours it,
-/// which needs a signed binary with a keychain access group entitlement and so waits for
-/// Developer ID signing (#48). Login keychain items are included in Time Machine backups
-/// and move with Migration Assistant, encrypted with the login password; this store does
-/// not prevent that. Each Keychain call is atomic on its item, so unlike Credential
-/// Manager a write needs no cross-process lock, and `set` does not read back what it wrote:
-/// the call's status is the answer.
+/// synchronizable. In the login keychain the accessibility class states intent only: that
+/// keychain ignores it. Only the data protection keychain (`kSecUseDataProtectionKeychain`)
+/// honours it, and it needs a binary signed with a keychain access group entitlement, as the
+/// Developer ID build is (#48). A store uses one of the two, and
+/// [`select_store`](super::select_store) picks it from the entitlement the running binary
+/// carries. Login keychain items are included in Time Machine backups and move with
+/// Migration Assistant, encrypted with the login password; this store does not prevent
+/// that. Each Keychain call is atomic on its item, so unlike Credential Manager a write
+/// needs no cross-process lock, and `set` does not read back what it wrote: the call's
+/// status is the answer.
 #[derive(Debug)]
 pub struct KeychainStore {
     service: String,
+    kind: KeychainKind,
 }
 
 impl KeychainStore {
@@ -298,6 +342,18 @@ impl KeychainStore {
     #[must_use]
     pub fn new() -> Self {
         Self::in_namespace(LEGACY_NAMESPACE)
+    }
+
+    /// The store of the data protection keychain for the items whose service is
+    /// `namespace`. Every call fails with `errSecMissingEntitlement` unless the running
+    /// binary carries the `keychain-access-groups` entitlement.
+    ///
+    /// # Panics
+    ///
+    /// As [`in_namespace`](Self::in_namespace).
+    #[must_use]
+    pub fn data_protection_in_namespace(namespace: &str) -> Self {
+        Self { kind: KeychainKind::DataProtection, ..Self::in_namespace(namespace) }
     }
 
     /// The store of the current user's items whose service is `namespace`. A second instance
@@ -312,7 +368,7 @@ impl KeychainStore {
     #[must_use]
     pub fn in_namespace(namespace: &str) -> Self {
         super::refuse_real_namespace_in_a_test_run(namespace);
-        Self { service: namespace.to_owned() }
+        Self { service: namespace.to_owned(), kind: KeychainKind::Login }
     }
 
     /// `<service>/<name>`, how errors refer to an item.
@@ -333,6 +389,11 @@ impl KeychainStore {
                 (kSecAttrAccount, account.0),
             ]
         };
+        if self.kind == KeychainKind::DataProtection {
+            // Without this key a macOS query and an add use the file-based login keychain.
+            // SAFETY: constants, as above.
+            entries.push(unsafe { (kSecUseDataProtectionKeychain, kCFBooleanTrue) });
+        }
         entries.extend_from_slice(extra);
         // The dictionary retains the strings; `service` and `account` release their own
         // references when they drop at the end of this function.
@@ -538,7 +599,10 @@ mod tests {
     fn entries_are_named_by_service_and_name() {
         // `in_namespace` refuses a real namespace in a test run, so these stores are built
         // as it builds them, minus the check.
-        let store = |service: &str| KeychainStore { service: service.to_owned() };
+        let store = |service: &str| KeychainStore {
+            service: service.to_owned(),
+            kind: KeychainKind::Login,
+        };
         assert_eq!(store(LEGACY_NAMESPACE).entry("api-key"), "chaveiro/api-key");
         assert_eq!(
             store("chaveiro-0123456789abcdef").entry("api-key"),
@@ -584,6 +648,35 @@ mod tests {
         assert!(
             !message.is_empty() && !message.contains("no message"),
             "(message for -25300): expected the system's text | received: {message:?}"
+        );
+    }
+
+    /// CI builds the tests unsigned, so no entitlement is there to find: the probe must say
+    /// so rather than fail. The positive answer needs a Developer ID signed binary with a
+    /// provisioning profile and is checked by hand on a Mac (docs/security.md).
+    #[test]
+    fn an_unsigned_test_binary_has_no_keychain_access_groups() {
+        assert!(
+            !RunningBinaryEntitlements.grants_keychain_access_groups(),
+            "(keychain-access-groups of the test binary): expected absent | received: granted"
+        );
+    }
+
+    /// The data protection flag really reaches the Keychain: without the entitlement the
+    /// system refuses the write with `errSecMissingEntitlement`, where the login keychain
+    /// would have taken it.
+    #[test]
+    fn a_data_protection_store_is_refused_without_the_entitlement() {
+        const errSecMissingEntitlement: OSStatus = -34018;
+        let store =
+            KeychainStore::data_protection_in_namespace(&unique_store("data-protection").service);
+        let _cleanup = DeleteOnDrop { store: &store, name: "api-key" };
+        let error = store.set("api-key", b"secret").unwrap_err();
+        let text = error.to_string();
+        assert!(
+            text.contains(&format!("received: OSStatus {errSecMissingEntitlement} (")),
+            "(set in the data protection keychain of an unsigned binary): expected OSStatus \
+             {errSecMissingEntitlement} | received: {text}"
         );
     }
 

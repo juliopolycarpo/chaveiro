@@ -1087,6 +1087,10 @@ msgid "The agent does not start at login. Enable it with `chaveiro autostart ena
 msgstr ""
 
 #: crates/chaveiro/src/render.rs
+msgid "The agent is registered for {program}, but macOS has not allowed it to start at login.\nAllow Chaveiro in System Settings > General > Login Items, then run `chaveiro autostart` again.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
 msgid "The agent starts at login from {program}, not from {agent}.\nRun `chaveiro autostart enable` to start this one instead.\n"
 msgstr ""
 
@@ -1104,6 +1108,22 @@ msgstr ""
 
 #: crates/chaveiro/src/render.rs
 msgid "The agent is registered and starts at your next login. There is no login session to start it in now.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "The agent is registered, but macOS needs your approval before it starts at login.\nAllow Chaveiro in System Settings > General > Login Items, then run `chaveiro autostart` to check.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "{bundle} may hold a login item of its own, which this command cannot see.\nCheck System Settings > General > Login Items, or run `{command} autostart` instead.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "{bundle} may already register its own login item, and this adds a LaunchAgent beside it.\nTo keep one, run `{command} autostart enable` instead and `chaveiro autostart disable` here.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "A login item registered by {bundle} stays: this command cannot remove it.\nSwitch it off in System Settings > General > Login Items, or run `{command} autostart disable`.\n"
 msgstr ""
 
 #: crates/chaveiro/src/render.rs

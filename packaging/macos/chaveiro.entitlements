@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The entitlements of a Developer ID build. $(TeamID) is the Apple team identifier, which
+  sign-app.sh puts in (APPLE_TEAM_ID); the file is not valid as it stands.
+
+  All three are restricted: macOS only honours them when an embedded provisioning profile
+  authorizes them, so sign-app.sh passes this file to codesign only when the bundle has one.
+  keychain-access-groups is what opens the data protection keychain to the agent
+  (crates/chaveiro-platform/src/credentials/keychain_selection.rs); the two identifiers
+  state the app's identity, which keychain access needs beside it.
+-->
+<plist version="1.0">
+<dict>
+	<key>com.apple.application-identifier</key>
+	<string>$(TeamID).io.github.juliopolycarpo.chaveiro</string>
+	<key>com.apple.developer.team-identifier</key>
+	<string>$(TeamID)</string>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(TeamID).io.github.juliopolycarpo.chaveiro</string>
+	</array>
+</dict>
+</plist>

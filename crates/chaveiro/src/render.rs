@@ -1006,6 +1006,10 @@ pub fn autostart_status(state: &AutostartState, agent: Option<&Path>) -> String 
             tr!("The agent does not start at login. Enable it with `chaveiro autostart enable`.\n")
                 .to_owned()
         }
+        (AutostartState::NeedsApproval { program }, _) => tr!(
+            "The agent is registered for {program}, but macOS has not allowed it to start at login.\nAllow Chaveiro in System Settings > General > Login Items, then run `chaveiro autostart` again.\n",
+            program = program.display(),
+        ),
         (AutostartState::Registered { program }, Some(agent)) if program != agent => tr!(
             "The agent starts at login from {program}, not from {agent}.\nRun `chaveiro autostart enable` to start this one instead.\n",
             program = program.display(),
@@ -1038,6 +1042,55 @@ pub fn autostart_enabled_at_next_login() -> String {
         "The agent is registered and starts at your next login. There is no login session to start it in now.\n"
     )
     .to_owned()
+}
+
+/// `chaveiro autostart enable` on macOS when the registration waits for the user to allow it
+/// in System Settings, so the agent starts neither now nor at the next login yet.
+#[must_use]
+pub fn autostart_needs_approval() -> String {
+    tr!(
+        "The agent is registered, but macOS needs your approval before it starts at login.\nAllow Chaveiro in System Settings > General > Login Items, then run `chaveiro autostart` to check.\n"
+    )
+    .to_owned()
+}
+
+/// The `chaveiro` inside `bundle`, the program that sees the login item the app registered.
+fn bundled_command(bundle: &Path) -> String {
+    // Written with `/`: an app bundle exists on macOS alone.
+    format!("{}/Contents/MacOS/chaveiro", bundle.display())
+}
+
+/// Appended to `chaveiro autostart` on macOS when this program is outside every app bundle
+/// and `bundle` holds an app that registers its own login item: macOS shows a registration
+/// only to the app that made it, so `status` cannot read it.
+#[must_use]
+pub fn autostart_status_beyond_reach(bundle: &Path) -> String {
+    tr!(
+        "{bundle} may hold a login item of its own, which this command cannot see.\nCheck System Settings > General > Login Items, or run `{command} autostart` instead.\n",
+        bundle = bundle.display(),
+        command = bundled_command(bundle),
+    )
+}
+
+/// Appended to `chaveiro autostart enable` in the same case: a LaunchAgent made here would
+/// start the agent beside the app's login item.
+#[must_use]
+pub fn autostart_enable_beyond_reach(bundle: &Path) -> String {
+    tr!(
+        "{bundle} may already register its own login item, and this adds a LaunchAgent beside it.\nTo keep one, run `{command} autostart enable` instead and `chaveiro autostart disable` here.\n",
+        bundle = bundle.display(),
+        command = bundled_command(bundle),
+    )
+}
+
+/// Appended to `chaveiro autostart disable` in the same case: the app's login item stays.
+#[must_use]
+pub fn autostart_disable_beyond_reach(bundle: &Path) -> String {
+    tr!(
+        "A login item registered by {bundle} stays: this command cannot remove it.\nSwitch it off in System Settings > General > Login Items, or run `{command} autostart disable`.\n",
+        bundle = bundle.display(),
+        command = bundled_command(bundle),
+    )
 }
 
 /// `chaveiro autostart disable`. `was_registered` says whether anything was removed.
@@ -1618,6 +1671,58 @@ mod tests {
         assert_eq!(
             autostart_disabled(false),
             "The agent did not start at login; nothing changed.\n"
+        );
+    }
+
+    #[test]
+    fn autostart_that_waits_for_approval_names_the_settings_pane() {
+        let waiting = AutostartState::NeedsApproval {
+            program: PathBuf::from("/Applications/Chaveiro.app/Contents/MacOS/chaveiro-agent"),
+        };
+        let status = autostart_status(&waiting, None);
+        assert!(
+            status.contains("/Applications/Chaveiro.app/Contents/MacOS/chaveiro-agent")
+                && status.contains("System Settings > General > Login Items"),
+            "(status of a registration waiting for approval): expected the program and the \
+             pane | received: {status}"
+        );
+        let enabled = autostart_needs_approval();
+        assert!(
+            enabled.contains("System Settings > General > Login Items")
+                && enabled.contains("`chaveiro autostart`"),
+            "(enable of a registration waiting for approval): expected the pane and the command \
+             to check | received: {enabled}"
+        );
+    }
+
+    #[test]
+    fn autostart_beyond_reach_names_the_app_and_where_to_look() {
+        let bundle = Path::new("/Applications/Chaveiro.app");
+        let command = "/Applications/Chaveiro.app/Contents/MacOS/chaveiro";
+        for (what, text, expected) in [
+            ("status", autostart_status_beyond_reach(bundle), format!("`{command} autostart`")),
+            (
+                "enable",
+                autostart_enable_beyond_reach(bundle),
+                format!("`{command} autostart enable`"),
+            ),
+            (
+                "disable",
+                autostart_disable_beyond_reach(bundle),
+                format!("`{command} autostart disable`"),
+            ),
+        ] {
+            assert!(
+                text.contains(&expected),
+                "(autostart {what} beyond reach): expected the command {expected} | received: \
+                 {text}"
+            );
+        }
+        let disable = autostart_disable_beyond_reach(bundle);
+        assert!(
+            disable.contains("cannot remove it") && disable.contains("Login Items"),
+            "(disable beyond reach): expected it to say the login item stays and where to \
+             switch it off | received: {disable}"
         );
     }
 
@@ -2850,6 +2955,13 @@ mod tests {
             &["/opt/chaveiro/chaveiro-agent", "/usr/bin/chaveiro-agent"],
             || autostart_status(&registered, Some(Path::new("/usr/bin/chaveiro-agent"))),
         );
+        let waiting = AutostartState::NeedsApproval { program: here.clone() };
+        assert_translated_around("autostart waiting", &["/opt/chaveiro/chaveiro-agent"], || {
+            autostart_status(&waiting, Some(&here))
+        });
+        assert_translated_around("autostart needs approval", &["chaveiro autostart"], || {
+            autostart_needs_approval()
+        });
         assert_translated_around("autostart enabled", &[], || autostart_enabled(true));
         assert_translated_around("autostart disabled", &[], || autostart_disabled(true));
     }

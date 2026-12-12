@@ -1,0 +1,83 @@
+# Signing the macOS release
+
+For the maintainer. The release workflow signs `Chaveiro.app` with a Developer ID and
+notarizes the `.dmg`. It needs the secrets below and nothing else from Apple. Without them
+it builds the same files signed ad hoc, and a pull request never signs, whatever is set.
+
+## Secrets
+
+Add them under Settings > Secrets and variables > Actions of the repository. Base64
+values come from `base64 -i <file>`; `base64 -i <file> | gh secret set <NAME>` sets one
+without it touching the clipboard.
+
+| Secret | What it holds |
+| --- | --- |
+| `APPLE_DEVELOPER_ID_P12_BASE64` | The Developer ID Application certificate and its private key, exported from Keychain Access as a `.p12`, in base64. |
+| `APPLE_DEVELOPER_ID_P12_PASSWORD` | The password chosen on that export. |
+| `APPLE_TEAM_ID` | The ten-character team identifier, from the membership page of the account. |
+| `APPLE_PROVISIONING_PROFILE_BASE64` | A Developer ID provisioning profile for the app ID `io.github.juliopolycarpo.chaveiro`, with Keychain Sharing enabled, in base64. Optional: without it the app is signed without the keychain entitlement and keeps the login keychain. |
+| `APPLE_NOTARY_KEY_ID` | The key identifier of an App Store Connect API key (Users and Access > Integrations > Team Keys, access Developer). |
+| `APPLE_NOTARY_ISSUER_ID` | The issuer identifier shown above that list. |
+| `APPLE_NOTARY_KEY_P8_BASE64` | The `.p8` private key of that key, in base64. Apple lets you download it once. |
+
+Signing runs on a `v*` tag, and on a manual run of the workflow from `main`; any other
+branch builds ad hoc and never reads the secrets, and neither does a pull request.
+
+- A tag with `APPLE_DEVELOPER_ID_P12_BASE64` set must have the other signing secrets too
+  (everything in the table but the provisioning profile): a missing one fails the run
+  before anything is built, so a release is not published with a warning from Gatekeeper.
+  The certificate must be one macOS trusts, and `spctl --assess` must accept the app.
+- A tag without `APPLE_DEVELOPER_ID_P12_BASE64` still builds, signed ad hoc, and the run
+  carries a warning saying so.
+- A manual run from `main` is the way to try the secrets before a tag
+  (`gh workflow run release.yml`): it keeps the files as workflow artifacts and drafts
+  nothing. With the notary secrets missing it signs, does not notarize, and warns.
+
+## What the pipeline does
+
+1. `packaging/macos/import-certificate.sh` puts the certificate in a temporary keychain,
+   `remove-certificate.sh` deletes it at the end of the job.
+2. `.github/scripts/macos-bundle.sh` assembles the bundle, embeds the provisioning profile
+   when there is one and the property list `SMAppService` registers the agent from, and calls
+   `packaging/macos/sign-app.sh`: every program, then the app, with the hardened runtime and
+   a secure timestamp. With a profile, each also carries
+   `packaging/macos/chaveiro.entitlements`: `keychain-access-groups`
+   `<TeamID>.io.github.juliopolycarpo.chaveiro`, and the two identifiers that go with it.
+   Those entitlements are restricted, which is why they are signed in only with a profile.
+3. `packaging/macos/notarize.sh` sends the app to `notarytool submit --wait` and staples the
+   ticket to it. `packaging/macos/make-dmg.sh` then makes the image from the stapled app
+   and signs it, and `notarize.sh` notarizes and staples the image too. The app a user
+   drags out of the image and the one in the archive both carry their ticket, so Gatekeeper
+   accepts them offline.
+4. The smoke test mounts the image, checks the signature and that the app inside is
+   stapled, and asks `spctl` about the app and the image. It also runs every program from
+   the signed bundle: a program macOS refuses to start fails the job before a release is
+   drafted.
+
+## What CI checks and what only a Mac can
+
+The `macos-bundle` job runs steps 1 to 3 with a self-signed certificate named like a
+Developer ID one and a stand-in profile: the import, the signing, the entitlements, the
+image. The decisions in the code (which keychain, which autostart mechanism, how a status
+reads) are unit tests against fakes. Four things cannot run without the account, so check
+them once on a Mac with the first signed build:
+
+- **Launch.** Every program starts from the signed bundle. Reports on Developer ID builds
+  say macOS honours an embedded profile for the bundle's main executable only, and kills a
+  nested program that claims `keychain-access-groups` with `Killed: 9`. If
+  `chaveiro-agent --version` is killed (the smoke test fails on the Apple silicon runner
+  before that), the agent needs a helper bundle of its own with a profile; until then, set
+  no `APPLE_PROVISIONING_PROFILE_BASE64`.
+- **Keychain.** `chaveiro status` names "macOS data protection Keychain" when the agent
+  carries the entitlement, and "macOS login Keychain" when it does not. After
+  `chaveiro vault login`, `security find-generic-password -s chaveiro` finds nothing in the
+  login keychain. Upgrading from a build with items in the login keychain moves them on the
+  first read; macOS may ask once to let the new signature read them, and an answer of Deny
+  makes that read fail until the item is removed or allowed.
+- **Start at login.** `chaveiro autostart enable` from `/Applications/Chaveiro.app` says the
+  agent needs approval; allow Chaveiro in System Settings > General > Login Items, run
+  `chaveiro autostart`, log out and in. `launchctl print
+  gui/$(id -u)/io.github.juliopolycarpo.chaveiro.bundled-agent` shows the job. Check that
+  `chaveiro autostart disable` leaves a running agent running: `SMAppService` may stop it.
+- **Gatekeeper.** `spctl --assess --type execute --verbose /Applications/Chaveiro.app` and
+  opening the downloaded `.dmg` in a browser-quarantined state.

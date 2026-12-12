@@ -220,6 +220,122 @@ jobs:
             echo "::error::(chaveiro autostart through a link): expected the bundle's chaveiro-agent named | received: $status"
             exit 1
           fi
+      # The disk image of the release, from the bundle as the ad-hoc path makes it, and the
+      # property list `SMAppService` registers the agent from, which must point at a program
+      # the bundle has.
+      - name: Pack the disk image and check the bundled LaunchAgent
+        run: |
+          set -euo pipefail
+          version=$(awk -F'"' '/^version = /{ print $2; exit }' Cargo.toml)
+          scratch=$(mktemp -d)
+          .github/scripts/macos-bundle.sh target/debug "$version" "$scratch/package"
+          app="$scratch/package/Chaveiro.app"
+          plist="$app/Contents/Library/LaunchAgents/io.github.juliopolycarpo.chaveiro.bundled-agent.plist"
+          label=$(plutil -extract Label raw "$plist")
+          bundle_program=$(plutil -extract BundleProgram raw "$plist")
+          [[ "$label" == io.github.juliopolycarpo.chaveiro.bundled-agent ]] || { echo "::error::(bundled LaunchAgent Label): expected io.github.juliopolycarpo.chaveiro.bundled-agent | received: $label"; exit 1; }
+          [[ -x "$app/$bundle_program" ]] || { echo "::error::(bundled LaunchAgent BundleProgram): expected an executable in the bundle | received: $bundle_program"; exit 1; }
+
+          packaging/macos/make-dmg.sh "$scratch/package" "$scratch/out/chaveiro.dmg"
+          .github/scripts/macos-check-disk-image.sh "$scratch/out/chaveiro.dmg" "$scratch/image" "chaveiro chaveiro-agent chaveiro-gui chaveiro-prompt"
+          # An ad-hoc image is left unsigned: a signature of no one proves nothing.
+          signature=$(codesign --display "$scratch/out/chaveiro.dmg" 2>&1 || true)
+          if [[ "$signature" != *"not signed at all"* ]]; then
+            echo "::error::(ad-hoc disk image): expected no signature | received: $signature"
+            exit 1
+          fi
+      # A certificate that cannot be imported must not leave an unlocked keychain on the
+      # runner, nor a search list that still names it.
+      - name: Clean up after a failed certificate import
+        run: |
+          set -euo pipefail
+          keychains() { security list-keychains -d user | tr -d '"' | tr -s ' ' | xargs; }
+          before=$(keychains)
+          scratch=$(mktemp -d)
+          garbage=$(echo "not a certificate" | base64)
+          if APPLE_DEVELOPER_ID_P12_BASE64="$garbage" APPLE_DEVELOPER_ID_P12_PASSWORD=unused \
+              RUNNER_TEMP="$scratch" packaging/macos/import-certificate.sh > /dev/null 2> "$scratch.log"; then
+            echo "::error::(import of a file that is no certificate): expected a failure | received: success"
+            exit 1
+          fi
+          after=$(keychains)
+          if [[ "$after" != "$before" ]]; then
+            echo "::error::(keychain search list after a failed import): expected $before | received: $after"
+            exit 1
+          fi
+          left=$(ls -A "$scratch")
+          if [[ -n "$left" ]]; then
+            echo "::error::(files after a failed import): expected none | received: $left"
+            exit 1
+          fi
+      # The Developer ID path as far as CI can go without Apple's account: a self-signed
+      # certificate named like one goes through the same import, signing and packing, with a
+      # stand-in profile. macOS trusts none of it, so nothing here runs the programs or asks
+      # Gatekeeper; notarization needs the real account.
+      - name: Sign with a test Developer ID certificate
+        run: |
+          set -euo pipefail
+          version=$(awk -F'"' '/^version = /{ print $2; exit }' Cargo.toml)
+          scratch=$(mktemp -d)
+          certificate=$(.github/scripts/make-test-signing-certificate.sh "$scratch/certificate")
+          APPLE_DEVELOPER_ID_P12_BASE64=$(base64 < "$certificate")
+          export APPLE_DEVELOPER_ID_P12_BASE64
+          export APPLE_DEVELOPER_ID_P12_PASSWORD=chaveiro-test
+          # The system trusts nothing in it, so a release run, which sets no test flag, must
+          # refuse it instead of signing with an identity Gatekeeper rejects.
+          if packaging/macos/import-certificate.sh > /dev/null 2> "$scratch/untrusted.log"; then
+            echo "::error::(import of an untrusted certificate): expected a failure without CHAVEIRO_SIGNING_TEST_CERTIFICATE | received: success"
+            exit 1
+          fi
+          grep -q 'expected a Developer ID Application certificate the system trusts' "$scratch/untrusted.log" || { echo "::error::(untrusted certificate error): expected the trust message | received: $(cat "$scratch/untrusted.log")"; exit 1; }
+
+          # The certificate is not Apple's, so the system does not trust it, there is no
+          # timestamp to take and no team in it.
+          export CHAVEIRO_SIGNING_TEST_CERTIFICATE=1
+          settings=$(packaging/macos/import-certificate.sh)
+          # NAME=value lines, as the release workflow appends them to GITHUB_ENV.
+          export $settings
+          trap 'packaging/macos/remove-certificate.sh' EXIT
+
+          export APPLE_TEAM_ID=TEST123456
+          echo "stand-in for a provisioning profile" > "$scratch/chaveiro.provisionprofile"
+          export CHAVEIRO_PROVISIONING_PROFILE="$scratch/chaveiro.provisionprofile"
+          .github/scripts/macos-bundle.sh target/debug "$version" "$scratch/package"
+          app="$scratch/package/Chaveiro.app"
+
+          signature=$(codesign --display --verbose=2 "$app" 2>&1)
+          echo "$signature"
+          grep -q '^Authority=Developer ID Application: Chaveiro CI Test (TEST123456)$' <<< "$signature" || { echo "::error::(app signature): expected the test Developer ID Application authority | received: $signature"; exit 1; }
+          grep -q 'flags=0x10000(runtime)' <<< "$signature" || { echo "::error::(app signature): expected the hardened runtime flag | received: $signature"; exit 1; }
+          [[ -f "$app/Contents/embedded.provisionprofile" ]] || { echo "::error::(embedded provisioning profile): expected it in the bundle | received: none"; exit 1; }
+          for program in chaveiro chaveiro-agent chaveiro-gui chaveiro-prompt; do
+            group=$(codesign --display --entitlements :- "$app/Contents/MacOS/$program" 2> /dev/null | plutil -extract keychain-access-groups.0 raw -o - -)
+            [[ "$group" == TEST123456.io.github.juliopolycarpo.chaveiro ]] || { echo "::error::(keychain-access-groups of $program): expected TEST123456.io.github.juliopolycarpo.chaveiro | received: $group"; exit 1; }
+          done
+
+          packaging/macos/make-dmg.sh "$scratch/package" "$scratch/out/chaveiro.dmg"
+          .github/scripts/macos-check-disk-image.sh "$scratch/out/chaveiro.dmg" "$scratch/image" "chaveiro chaveiro-agent chaveiro-gui chaveiro-prompt"
+          image_signature=$(codesign --display --verbose=2 "$scratch/out/chaveiro.dmg" 2>&1)
+          grep -q '^Authority=Developer ID Application: Chaveiro CI Test (TEST123456)$' <<< "$image_signature" || { echo "::error::(disk image signature): expected the test Developer ID Application authority | received: $image_signature"; exit 1; }
+
+          # Notarization needs Apple, but the checks around it do not. An image whose app
+          # carries no ticket must fail the stapled-app check the release asks of a
+          # notarized one, and notarize.sh names the secret it lacks before any upload.
+          if CHAVEIRO_REQUIRE_STAPLED_APP=1 .github/scripts/macos-check-disk-image.sh "$scratch/out/chaveiro.dmg" "$scratch/image-stapled" "chaveiro chaveiro-agent chaveiro-gui chaveiro-prompt" > /dev/null 2>&1; then
+            echo "::error::(stapled app check on an unnotarized image): expected a failure | received: success"
+            exit 1
+          fi
+          refusal=$(env -u APPLE_NOTARY_KEY_ID -u APPLE_NOTARY_ISSUER_ID -u APPLE_NOTARY_KEY_P8_BASE64 packaging/macos/notarize.sh "$app" 2>&1 || true)
+          grep -q '(APPLE_NOTARY_KEY_ID): expected a value | received: nothing' <<< "$refusal" || { echo "::error::(notarize.sh without credentials): expected the missing secret named | received: $refusal"; exit 1; }
+
+          # Without a profile the entitlements are left out: macOS would kill the programs.
+          unset CHAVEIRO_PROVISIONING_PROFILE
+          .github/scripts/macos-bundle.sh target/debug "$version" "$scratch/without-profile"
+          entitlements=$(codesign --display --entitlements :- "$scratch/without-profile/Chaveiro.app/Contents/MacOS/chaveiro-agent" 2>&1 || true)
+          if [[ "$entitlements" == *keychain-access-groups* ]]; then
+            echo "::error::(entitlements of a bundle without a profile): expected none | received: $entitlements"
+            exit 1
+          fi
       # Intel builds carry no signature of their own, where the linker signs Apple silicon
       # ones, and the bundle signing once failed on them only. Four small programs for
       # x86_64 stand in for the real ones: only their signing is in question.

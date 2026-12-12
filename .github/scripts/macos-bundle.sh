@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Assembles Chaveiro.app from built programs, ad-hoc signs it and checks what it made.
+# Assembles Chaveiro.app from built programs, signs it and checks what it made.
 #
 #   macos-bundle.sh <programs-dir> <version> <destination-dir>
 #
@@ -13,8 +13,15 @@
 # so opening the app shows it. LSUIElement keeps every program of the bundle out of the Dock
 # and the application switcher: the agent and the dialog are not apps to switch to.
 #
-# The signature is ad hoc (`codesign -s -`): it seals the bundle against damage, it names no
-# developer. Developer ID signing and notarization are separate work.
+# Contents/Library/LaunchAgents holds the property list `SMAppService` registers the agent
+# from (packaging/macos). The agent runs from Contents/MacOS: the list names it relative to
+# the bundle.
+#
+# The signature is ad hoc by default: it seals the bundle against damage and names no
+# developer. With CHAVEIRO_SIGNING_IDENTITY set (packaging/macos/import-certificate.sh) the
+# bundle is signed with a Developer ID instead, see packaging/macos/sign-app.sh. A
+# provisioning profile in the file CHAVEIRO_PROVISIONING_PROFILE is embedded first, which
+# is what lets the signed programs carry the keychain access group entitlement.
 set -euo pipefail
 
 if [[ $# -ne 3 ]]; then
@@ -34,9 +41,11 @@ fi
 
 PROGRAMS=(chaveiro chaveiro-agent chaveiro-gui chaveiro-prompt)
 MAIN_EXECUTABLE=chaveiro-gui
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+packaging="$here/../../packaging/macos"
 app="$destination/Chaveiro.app"
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Library/LaunchAgents"
 for program in "${PROGRAMS[@]}"; do
   if [[ ! -x "$programs/$program" ]]; then
     echo "::error::(bundle program): expected an executable file | received: nothing at $programs/$program" >&2
@@ -77,16 +86,19 @@ chmod 0644 "$app/Contents/Info.plist"
 
 plutil -lint "$app/Contents/Info.plist"
 
-# The programs that are not the main executable first, then the bundle, which signs the main
-# executable and seals the rest. Signing chaveiro-gui by itself would not work: codesign
-# takes the main executable of a bundle for the bundle and refuses it while another program
-# in Contents/MacOS is unsigned. Builds for Apple silicon hide this, as the linker has
-# already signed them; Intel builds are unsigned.
-for program in "${PROGRAMS[@]}"; do
-  if [[ "$program" != "$MAIN_EXECUTABLE" ]]; then
-    codesign --force --sign - "$app/Contents/MacOS/$program"
+install -m 0644 "$packaging/io.github.juliopolycarpo.chaveiro.bundled-agent.plist" \
+  "$app/Contents/Library/LaunchAgents/io.github.juliopolycarpo.chaveiro.bundled-agent.plist"
+plutil -lint "$app/Contents/Library/LaunchAgents/io.github.juliopolycarpo.chaveiro.bundled-agent.plist"
+
+if [[ -n "${CHAVEIRO_PROVISIONING_PROFILE:-}" ]]; then
+  if [[ ! -f "$CHAVEIRO_PROVISIONING_PROFILE" ]]; then
+    echo "::error::(CHAVEIRO_PROVISIONING_PROFILE): expected a file | received: $CHAVEIRO_PROVISIONING_PROFILE" >&2
+    exit 1
   fi
-done
-codesign --force --sign - "$app"
-codesign --verify --strict --verbose=2 "$app"
+  install -m 0644 "$CHAVEIRO_PROVISIONING_PROFILE" "$app/Contents/embedded.provisionprofile"
+fi
+
+# Ad hoc unless CHAVEIRO_SIGNING_IDENTITY names a Developer ID; the script verifies what it
+# signed.
+"$packaging/sign-app.sh" "$app"
 echo "$app"

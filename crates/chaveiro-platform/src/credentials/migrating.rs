@@ -39,10 +39,16 @@ pub(super) trait MigrationTarget: CredentialStore {
 /// old file before a `delete` would otherwise write it back afterwards. Between processes
 /// only the add-only write protects a newer token; the agent is the one writer of
 /// credentials, so two processes do not normally race.
+///
+/// When an entry is in both stores, `current` wins by default: the legacy copy is a leftover
+/// of a migration that did not finish. [`legacy_wins_conflicts`](Self::legacy_wins_conflicts)
+/// reverses that for a legacy store that an older program keeps writing to.
 #[derive(Debug)]
 pub(super) struct MigratingStore<Current, Legacy> {
     current: Current,
     legacy: Legacy,
+    /// Whether an entry in both stores is the legacy one's: see `legacy_wins_conflicts`.
+    legacy_wins: bool,
     /// Names whose legacy entry this process has already dealt with, so a read removes
     /// a leftover file once and not on every call. The lock around it is the one that
     /// serializes the operations.
@@ -51,7 +57,23 @@ pub(super) struct MigratingStore<Current, Legacy> {
 
 impl<Current: MigrationTarget, Legacy: CredentialStore> MigratingStore<Current, Legacy> {
     pub(super) fn new(current: Current, legacy: Legacy) -> Self {
-        Self { current, legacy, swept: Mutex::default() }
+        Self { current, legacy, legacy_wins: false, swept: Mutex::default() }
+    }
+
+    /// Makes the legacy entry the newer one when both stores hold a name.
+    ///
+    /// For a legacy store that a program without access to `current` still writes to: a
+    /// build that cannot use the data protection keychain logs in and out in the login
+    /// keychain, after an entitled build moved the items out of it. Whatever is in the legacy
+    /// store then was written after the move, so the first read of a name in a process
+    /// replaces the `current` copy with it, read back, and only then removes the legacy
+    /// entry. A failed step keeps the legacy entry, returns the error and is tried again on
+    /// the next read: the stale `current` copy is never served meanwhile.
+    // Only the Keychain layers on macOS use it; Linux builds this module for the Secret Service.
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn legacy_wins_conflicts(mut self) -> Self {
+        self.legacy_wins = true;
+        self
     }
 
     /// Takes the lock that serializes operations. A panic while it was held cannot leave
@@ -92,6 +114,60 @@ impl<Current: MigrationTarget, Legacy: CredentialStore> MigratingStore<Current, 
             .map_err(|error| migration_error(name, "remove the old entry", &error))?;
         Ok(stored)
     }
+
+    /// Makes `newer`, the legacy entry `name`, the entry of `current` that `held` is, and
+    /// returns what `current` holds afterwards.
+    fn replace_with_legacy(
+        &self,
+        name: &str,
+        held: &SecretBytes,
+        newer: &SecretBytes,
+    ) -> io::Result<SecretBytes> {
+        let stored = if held.expose() == newer.expose() {
+            // Both stores agree: only the legacy copy is left to remove.
+            held.expose().to_vec()
+        } else {
+            self.current
+                .set(name, newer.expose())
+                .map_err(|error| replacement_error(name, "write the newer entry", &error))?;
+            let read_back = self
+                .current
+                .get(name)
+                .map_err(|error| replacement_error(name, "read back", &error))?;
+            match read_back {
+                Some(read_back) if read_back.expose() == newer.expose() => {
+                    read_back.expose().to_vec()
+                }
+                other => {
+                    return Err(io::Error::other(format!(
+                        "(credential replacement of {name}): expected the {} bytes written to \
+                         read back | received: {}; the newer entry is kept",
+                        newer.len(),
+                        other.map_or("no entry".to_owned(), |other| format!(
+                            "{} other bytes",
+                            other.len()
+                        ))
+                    )));
+                }
+            }
+        };
+        self.legacy
+            .delete(name)
+            .map_err(|error| replacement_error(name, "remove the old entry", &error))?;
+        Ok(SecretBytes::new(stored))
+    }
+}
+
+/// An error for the `step` of replacing `name` with the legacy entry that failed with
+/// `cause`, of the same kind.
+fn replacement_error(name: &str, step: &str, cause: &io::Error) -> io::Error {
+    io::Error::new(
+        cause.kind(),
+        format!(
+            "(credential replacement of {name}): expected to {step} | received: {cause}; the \
+             newer entry is kept"
+        ),
+    )
 }
 
 /// An error for the `step` of moving `name` that failed with `cause`, of the same kind.
@@ -111,6 +187,22 @@ impl<Current: MigrationTarget, Legacy: CredentialStore> CredentialStore
     fn get(&self, name: &str) -> io::Result<Option<SecretBytes>> {
         let mut swept = self.serialize();
         if let Some(secret) = self.current.get(name)? {
+            if self.legacy_wins {
+                if swept.contains(name) {
+                    return Ok(Some(secret));
+                }
+                let newer = self
+                    .legacy
+                    .get(name)
+                    .map_err(|error| replacement_error(name, "read the newer entry", &error))?;
+                let secret = match newer {
+                    Some(newer) => self.replace_with_legacy(name, &secret, &newer)?,
+                    None => secret,
+                };
+                // Only a read that got through is final; a failure above is tried again.
+                swept.insert(name.to_owned());
+                return Ok(Some(secret));
+            }
             // A migration whose last step, removing the file, failed leaves this read
             // serving the Keychain copy next to a plaintext one. The first read of a name
             // in this process tries once more to remove it.
@@ -159,8 +251,10 @@ impl<Current: MigrationTarget, Legacy: CredentialStore> CredentialStore
     }
 }
 
+// Visible to the sibling modules that build on a `MigratingStore`, so they test against the
+// same in-memory fake.
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
@@ -192,11 +286,16 @@ mod tests {
 
     /// An in-memory store whose state the test keeps a handle to.
     #[derive(Clone, Default, Debug)]
-    struct MemoryStore(Arc<MemoryState>);
+    pub(in crate::credentials) struct MemoryStore(Arc<MemoryState>);
 
     impl MemoryStore {
-        fn holds(&self, name: &str) -> bool {
+        pub(in crate::credentials) fn holds(&self, name: &str) -> bool {
             self.0.entries.lock().unwrap().contains_key(name)
+        }
+
+        /// Makes every later write fail, as a keychain that refuses the app does.
+        pub(in crate::credentials) fn fail_writes(&self) {
+            self.0.fail_writes.store(true, Ordering::Relaxed);
         }
     }
 
@@ -283,6 +382,32 @@ mod tests {
         legacy.set("api-key", b"stale").unwrap();
         current.set("api-key", b"fresh").unwrap();
         assert_eq!(store.get("api-key").unwrap().unwrap().expose(), b"fresh");
+    }
+
+    #[test]
+    fn a_legacy_entry_that_wins_conflicts_replaces_the_current_one_and_is_removed() {
+        let (current, legacy) = (MemoryStore::default(), MemoryStore::default());
+        let store = MigratingStore::new(current.clone(), legacy.clone()).legacy_wins_conflicts();
+        current.set("api-key", b"stale").unwrap();
+        legacy.set("api-key", b"newer").unwrap();
+        assert_eq!(store.get("api-key").unwrap().unwrap().expose(), b"newer");
+        assert!(!legacy.holds("api-key"), "(legacy): expected the entry removed");
+        // The replacement is final: the next read is served by `current` alone.
+        assert_eq!(current.get("api-key").unwrap().unwrap().expose(), b"newer");
+        assert_eq!(store.get("api-key").unwrap().unwrap().expose(), b"newer");
+    }
+
+    #[test]
+    fn equal_copies_leave_one_and_a_current_entry_alone_is_kept() {
+        let (current, legacy) = (MemoryStore::default(), MemoryStore::default());
+        let store = MigratingStore::new(current.clone(), legacy.clone()).legacy_wins_conflicts();
+        current.set("same", b"value").unwrap();
+        legacy.set("same", b"value").unwrap();
+        current.set("alone", b"only").unwrap();
+        assert_eq!(store.get("same").unwrap().unwrap().expose(), b"value");
+        assert!(!legacy.holds("same"), "(legacy): expected the duplicate removed");
+        assert_eq!(store.get("alone").unwrap().unwrap().expose(), b"only");
+        assert!(current.holds("alone"), "(current): expected the lone entry kept");
     }
 
     #[test]

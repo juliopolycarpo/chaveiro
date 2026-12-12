@@ -100,6 +100,37 @@ pub struct SystemClipboard {
     clipboard: Option<arboard::Clipboard>,
     /// The key of the hashes in [`ClipboardMark`], new for each process.
     keys: RandomState,
+    /// When this clipboard last wrote, for the pause X11 wants before it is dropped.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    last_write: Option<Instant>,
+}
+
+/// How long arboard wants a write to have been on the X11 selection before the clipboard is
+/// dropped, so a clipboard manager gets to take it over; arboard prints a two-line hint
+/// when the drop comes sooner than its own 100 ms, and a little more is added for the
+/// time between its stamp and ours.
+#[cfg(all(unix, not(target_os = "macos")))]
+const X11_HANDOFF: Duration = Duration::from_millis(110);
+
+/// How much longer a clipboard written at `last_write` has to stay before it is dropped.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn handoff_wait(last_write: Option<Instant>, now: Instant) -> Duration {
+    last_write
+        .map_or(Duration::ZERO, |at| X11_HANDOFF.saturating_sub(now.saturating_duration_since(at)))
+}
+
+/// A program that copies, clears the clipboard and ends has dropped it milliseconds after
+/// the write, which arboard answers by printing a hint on a terminal that is meant for
+/// programs that forgot to keep it: `Cleared the clipboard.` was followed by "dropped very
+/// quickly". The pause here is what the hint asks for; a clipboard written long ago, or
+/// never, drops at once.
+#[cfg(all(unix, not(target_os = "macos")))]
+impl Drop for SystemClipboard {
+    fn drop(&mut self) {
+        if self.clipboard.is_some() {
+            thread::sleep(handoff_wait(self.last_write, Instant::now()));
+        }
+    }
 }
 
 impl Default for SystemClipboard {
@@ -112,7 +143,20 @@ impl SystemClipboard {
     /// A clipboard not opened yet.
     #[must_use]
     pub fn new() -> Self {
-        Self { clipboard: None, keys: RandomState::new() }
+        Self {
+            clipboard: None,
+            keys: RandomState::new(),
+            #[cfg(all(unix, not(target_os = "macos")))]
+            last_write: None,
+        }
+    }
+
+    /// Notes that the clipboard was just written to.
+    fn wrote(&mut self) {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            self.last_write = Some(Instant::now());
+        }
     }
 
     fn open(&mut self) -> Result<&mut arboard::Clipboard, String> {
@@ -168,6 +212,7 @@ impl SecretClipboard for SystemClipboard {
         let clipboard = self.open()?;
         let written =
             if sensitive { put_sensitive(clipboard, text) } else { clipboard.set_text(text) };
+        self.wrote();
         written.map_err(|error| format!("(clipboard): expected to copy | received: {error}"))?;
         Ok(ClipboardMark { sequence: sequence_number(), digest })
     }
@@ -201,6 +246,7 @@ impl SecretClipboard for SystemClipboard {
         let emptied = clipboard.set_text("");
         #[cfg(not(all(unix, not(target_os = "macos"))))]
         let emptied = clipboard.clear();
+        self.wrote();
         emptied.map_err(|error| format!("(clipboard): expected to empty it | received: {error}"))
     }
 }
@@ -583,6 +629,42 @@ mod tests {
             FakeClipboard { fail_next: Some("no display".into()), ..FakeClipboard::default() };
         assert_eq!(clipboard.put("x", false), Err("no display".to_owned()));
         assert!(clipboard.put("x", false).is_ok());
+    }
+
+    /// Found in a live run: `vault get --copy` on X11 ended with arboard's "Clipboard was
+    /// dropped very quickly after writing (4ms)" under `Cleared the clipboard.`
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_clipboard_written_a_moment_ago_waits_out_the_x11_handoff_before_it_drops() {
+        let written = Instant::now();
+        let at = |after_ms: u64| written + Duration::from_millis(after_ms);
+        for (after_ms, wait_ms) in [(0, 110), (4, 106), (109, 1), (110, 0), (5_000, 0)] {
+            assert_eq!(
+                handoff_wait(Some(written), at(after_ms)),
+                Duration::from_millis(wait_ms),
+                "(dropped {after_ms} ms after the write): expected a wait of {wait_ms} ms"
+            );
+        }
+        assert_eq!(
+            handoff_wait(None, written),
+            Duration::ZERO,
+            "(nothing written): expected no wait"
+        );
+        // A clock that reads earlier than the write (it does not run backwards, but a made-up
+        // one might) asks for the whole pause, not for a panic.
+        assert_eq!(handoff_wait(Some(at(50)), written), X11_HANDOFF);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_clipboard_never_opened_or_never_written_drops_without_a_pause() {
+        let started = Instant::now();
+        drop(SystemClipboard::new());
+        assert!(
+            started.elapsed() < X11_HANDOFF,
+            "(drop of an unused clipboard): expected no pause | received: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

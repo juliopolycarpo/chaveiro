@@ -281,14 +281,23 @@ jobs:
           APPLE_DEVELOPER_ID_P12_BASE64=$(base64 < "$certificate")
           export APPLE_DEVELOPER_ID_P12_BASE64
           export APPLE_DEVELOPER_ID_P12_PASSWORD=chaveiro-test
+          # The system trusts nothing in it, so a release run, which sets no test flag, must
+          # refuse it instead of signing with an identity Gatekeeper rejects.
+          if packaging/macos/import-certificate.sh > /dev/null 2> "$scratch/untrusted.log"; then
+            echo "::error::(import of an untrusted certificate): expected a failure without CHAVEIRO_SIGNING_TEST_CERTIFICATE | received: success"
+            exit 1
+          fi
+          grep -q 'expected a Developer ID Application certificate the system trusts' "$scratch/untrusted.log" || { echo "::error::(untrusted certificate error): expected the trust message | received: $(cat "$scratch/untrusted.log")"; exit 1; }
+
+          # The certificate is not Apple's, so the system does not trust it, there is no
+          # timestamp to take and no team in it.
+          export CHAVEIRO_SIGNING_TEST_CERTIFICATE=1
           settings=$(packaging/macos/import-certificate.sh)
           # NAME=value lines, as the release workflow appends them to GITHUB_ENV.
           export $settings
           trap 'packaging/macos/remove-certificate.sh' EXIT
 
           export APPLE_TEAM_ID=TEST123456
-          # The certificate is not Apple's, so there is no timestamp to take and no team in it.
-          export CHAVEIRO_SIGNING_TEST_CERTIFICATE=1
           echo "stand-in for a provisioning profile" > "$scratch/chaveiro.provisionprofile"
           export CHAVEIRO_PROVISIONING_PROFILE="$scratch/chaveiro.provisionprofile"
           .github/scripts/macos-bundle.sh target/debug "$version" "$scratch/package"

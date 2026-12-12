@@ -20,11 +20,18 @@ without it touching the clipboard.
 | `APPLE_NOTARY_ISSUER_ID` | The issuer identifier shown above that list. |
 | `APPLE_NOTARY_KEY_P8_BASE64` | The `.p8` private key of that key, in base64. Apple lets you download it once. |
 
-With `APPLE_DEVELOPER_ID_P12_BASE64` set, a `v*` tag or a manual run of the release workflow
-signs. The notary secrets decide whether it notarizes: signed and not notarized is
-reported as a warning and Gatekeeper then warns on the image. A manual run
-(`gh workflow run release.yml`) keeps the files as workflow artifacts and drafts nothing, so
-it is the way to try the secrets before a tag.
+Signing runs on a `v*` tag, and on a manual run of the workflow from `main`; any other
+branch builds ad hoc and never reads the secrets, and neither does a pull request.
+
+- A tag with `APPLE_DEVELOPER_ID_P12_BASE64` set must have the other signing secrets too
+  (everything in the table but the provisioning profile): a missing one fails the run
+  before anything is built, so a release is not published with a warning from Gatekeeper.
+  The certificate must be one macOS trusts, and `spctl --assess` must accept the app.
+- A tag without `APPLE_DEVELOPER_ID_P12_BASE64` still builds, signed ad hoc, and the run
+  carries a warning saying so.
+- A manual run from `main` is the way to try the secrets before a tag
+  (`gh workflow run release.yml`): it keeps the files as workflow artifacts and drafts
+  nothing. With the notary secrets missing it signs, does not notarize, and warns.
 
 ## What the pipeline does
 

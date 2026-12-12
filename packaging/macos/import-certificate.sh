@@ -8,8 +8,10 @@
 # is a file in RUNNER_TEMP (or the system's temporary directory) that is put first in the
 # user's search list so codesign finds the identity; remove-certificate.sh deletes it.
 #
-# When any step fails the keychain is deleted and the user's search list put back: the
-# caller never got its path to clean up.
+# The identity must be one the system trusts (not expired, not revoked, chained to Apple's
+# Developer ID authority). CHAVEIRO_SIGNING_TEST_CERTIFICATE=1, set by CI for its own
+# certificate, accepts one it does not. When any step fails the keychain is deleted and the
+# user's search list put back: the caller never got its path to clean up.
 #
 # Standard output carries the two variables the other scripts read, one `NAME=value` per
 # line: CHAVEIRO_SIGNING_IDENTITY (the certificate's hash) and CHAVEIRO_SIGNING_KEYCHAIN
@@ -76,17 +78,13 @@ if [[ -z "$identity" ]]; then
   security import "$scratch/DeveloperIDG2CA.cer" -k "$keychain" >&2
   identity=$(find_identity -v)
 fi
-if [[ -z "$identity" ]]; then
-  # An identity the system does not trust (expired, revoked, a test certificate) is still
-  # one codesign can be asked to use, and it says why it cannot.
+if [[ -z "$identity" && -n "${CHAVEIRO_SIGNING_TEST_CERTIFICATE:-}" ]]; then
+  # CI's own certificate chains to nothing the system trusts; codesign can still use it.
   identity=$(find_identity)
-  if [[ -n "$identity" ]]; then
-    echo "::warning::(signing identity $identity): expected a certificate the system trusts | received: one it does not" >&2
-  fi
 fi
 if [[ -z "$identity" ]]; then
   security find-identity -p codesigning "$keychain" >&2 || true
-  echo "::error::(signing identity): expected a Developer ID Application certificate in the .p12 | received: none" >&2
+  echo "::error::(signing identity): expected a Developer ID Application certificate the system trusts in the .p12 | received: none" >&2
   exit 1
 fi
 echo "Signing identity: $identity" >&2

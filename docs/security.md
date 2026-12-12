@@ -692,8 +692,10 @@ What a start does:
 - Until an unlock yields the key the baseline names, each key is served with the stricter of
   the file and the baseline, setting by setting (the gate that asks more, the shorter
   retention, the union of `relock_on`, the origins both allow, the shorter burst and
-  `[vault]` times); a key the baseline does not know gets what an entry that sets only its
-  path gets. A file that only tightens is served as written.
+  `[vault]` times; a key's own `burst` is on only when every side whose gate asks has it
+  on, so a file that turns the gate off does not take the approved burst away); a key the
+  baseline does not know gets what an entry that sets only its path gets. A file that only
+  tightens is served as written.
 - A `[agent].prompter` that the baseline does not name is not used: the bundled dialog asks
   until the baseline is verified and names it. Before that the baseline cannot be checked,
   so what it says about the prompter is not believed. A file that names another prompter

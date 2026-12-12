@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use chaveiro_core::config::Config;
 use chaveiro_core::policy::{Gate, KeyPolicy};
+use chaveiro_core::policy_change::policy_changes;
 use chaveiro_platform::display::DisplayEnvironment;
 use chaveiro_proto::{ErrorCode, ProblemKind, Request, Response, SshKeyPolicy};
 use chaveiro_ssh::agent::Requester;
@@ -242,6 +243,37 @@ fn a_file_that_loosens_is_served_the_stricter_of_itself_and_the_baseline() {
         "(served gate): expected the approved one"
     );
     assert_eq!(held.agent.burst, Duration::from_secs(10), "(served burst): expected the approved");
+}
+
+#[test]
+fn putting_the_approved_file_back_after_a_loosened_one_loosens_nothing() {
+    // Found in a live run: the held-back key lost its burst because the file's gate none
+    // has none, so `chaveiro reload` with the approved file read as a burst turned on.
+    let directory = key_directory("baseline-restore-after-hold-back");
+    let approved = config_of(&work_key("confirm"));
+    let file = recorded(&directory, &work_key("confirm"), mac_key("key-file:SHA256:work", 7));
+    let loosened = config_of(&work_key("none"));
+    let baseline = baseline_over(&file, &Arc::new(CollectedAudit::default()), &loosened, true);
+    let mut served = entries_of(&directory, &loosened);
+    baseline.hold_back_entries(&mut served);
+
+    let approved_entries = entries_of(&directory, &approved);
+    let loosened_by_restoring: Vec<String> =
+        policy_changes(&served[0].policy, &approved_entries[0].policy)
+            .iter()
+            .filter(|change| change.loosens)
+            .map(ToString::to_string)
+            .collect();
+
+    assert!(
+        approved_entries[0].policy.burst,
+        "(approved confirm key): expected the default burst to be on"
+    );
+    assert_eq!(
+        loosened_by_restoring,
+        Vec::<String>::new(),
+        "(approved file against the held-back key): expected nothing loosened"
+    );
 }
 
 #[test]

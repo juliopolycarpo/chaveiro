@@ -172,7 +172,11 @@ fn burst_loosens(old: &KeyPolicy, new: &KeyPolicy) -> bool {
 
 /// The policy that asks for at least as much as `approved` and as `wanted`, setting by
 /// setting: the stricter gate, the shorter retentions, the events of both, the origins both
-/// allow, `gui-only` if either says so, and a burst only when both offer one.
+/// allow, `gui-only` if either says so, and a burst only when every side whose gate asks
+/// offers one. A side whose gate asks nothing has no say on the burst, since the flag does
+/// nothing there (as `burst_loosens` judges it): without that, a file that turned the gate off
+/// would also turn the approved burst off, and putting the approved file back would read as
+/// a burst turned on.
 ///
 /// It is what a restart serves until the user approves what the file loosens:
 /// `policy_changes(approved, &merged)` and `policy_changes(wanted, &merged)` list no
@@ -205,7 +209,18 @@ pub fn stricter_policy(approved: &KeyPolicy, wanted: &KeyPolicy) -> KeyPolicy {
         } else {
             PromptMode::Any
         },
-        burst: approved.burst && wanted.burst,
+        burst: stricter_burst(approved, wanted),
+    }
+}
+
+/// The burst of [`stricter_policy`]: the flags of the sides whose gate asks, all of which
+/// have to offer it. With no side that asks, the flag means nothing and both are kept.
+fn stricter_burst(approved: &KeyPolicy, wanted: &KeyPolicy) -> bool {
+    let asks = |policy: &KeyPolicy| policy.gate != Gate::None;
+    match (asks(approved), asks(wanted)) {
+        (true, false) => approved.burst,
+        (false, true) => wanted.burst,
+        (true, true) | (false, false) => approved.burst && wanted.burst,
     }
 }
 
@@ -514,6 +529,54 @@ mod tests {
             changes.iter().all(|change| !change.loosens),
             "(none → confirm): expected no change to loosen | received: {changes:?}"
         );
+    }
+
+    /// Found in a live run: a restart with a file that turned a key's gate off served the key
+    /// with its burst off too, since the file's burst was off. Putting the approved file back
+    /// then read as a burst turned on, and `chaveiro reload` asked for an approval to return
+    /// to what the user had approved.
+    #[test]
+    fn a_file_that_turned_the_gate_off_does_not_take_the_approved_burst_away() {
+        let approved = KeyPolicy { burst: true, ..confirm_policy() };
+        let gate_off = KeyPolicy {
+            gate: Gate::None,
+            retain: Retention::Session,
+            max_retain: Retention::Session,
+            burst: false,
+            ..confirm_policy()
+        };
+        for (label, served) in [
+            ("approved, then the file", stricter_policy(&approved, &gate_off)),
+            ("the file, then approved", stricter_policy(&gate_off, &approved)),
+        ] {
+            assert_eq!(served.gate, Gate::Confirm, "({label}): expected the gate that asks");
+            assert!(served.burst, "({label}): expected the approved burst | received: off");
+            let loosened: Vec<String> = policy_changes(&served, &approved)
+                .iter()
+                .filter(|change| change.loosens)
+                .map(ToString::to_string)
+                .collect();
+            assert!(
+                loosened.is_empty(),
+                "({label}, putting the approved policy back): expected nothing loosened | \
+                 received: {loosened:?}"
+            );
+        }
+    }
+
+    /// The other half: a side that asks and offers no burst still takes it away, and two
+    /// sides that ask need both to offer one.
+    #[test]
+    fn a_side_that_asks_and_offers_no_burst_still_takes_it_away() {
+        let with_burst = KeyPolicy { burst: true, ..confirm_policy() };
+        let without_burst = KeyPolicy { burst: false, ..confirm_policy() };
+        assert!(!stricter_policy(&with_burst, &without_burst).burst);
+        assert!(!stricter_policy(&without_burst, &with_burst).burst);
+        assert!(stricter_policy(&with_burst, &with_burst).burst);
+        // Neither side asks: the flag means nothing, and the two are combined as before.
+        let free = |burst| KeyPolicy { gate: Gate::None, burst, ..confirm_policy() };
+        assert!(!stricter_policy(&free(true), &free(false)).burst);
+        assert!(stricter_policy(&free(true), &free(true)).burst);
     }
 
     #[test]

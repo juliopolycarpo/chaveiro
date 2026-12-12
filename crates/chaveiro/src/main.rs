@@ -210,7 +210,7 @@ fn main() -> ExitCode {
         return print(&render::ssh_setup(style, &paths.agent));
     }
     if command == Command::ForceStop {
-        let access = match std::env::current_exe() {
+        let access = match autostart::running_executable() {
             Ok(executable) => force_stop::ControlChannelAccess {
                 control: paths.control.clone(),
                 agent_program: autostart::agent_path_beside(&executable),

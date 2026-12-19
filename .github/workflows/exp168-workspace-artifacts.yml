@@ -1,0 +1,79 @@
+name: exp168-workspace-artifacts
+
+# Experiment of #168, option A. Not a required check; the branch is deleted afterwards.
+# Both arms are jobs of one run on the same runner class. Each arm has a cache key of its
+# own, primed by the first run of the branch and restored exactly by the later ones:
+#   base: the cache as ci.yml makes it (dependencies only)
+#   ws:   the same with `cache-workspace-crates: true` (workspace crates kept)
+on:
+  push:
+    branches: [exp/168-workspace-artifacts]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUSTFLAGS: -D warnings
+
+jobs:
+  trial:
+    name: ${{ matrix.arm }} (${{ matrix.os }}, ${{ matrix.group.id }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        arm: [base, ws]
+        group:
+          - id: agent
+            packages: -p chaveiro-agent -p chaveiro-clipboard --features chaveiro-clipboard/fake
+          - id: rest
+            packages: --workspace --exclude chaveiro-gui --exclude chaveiro-prompt --exclude chaveiro-agent --exclude chaveiro-clipboard --features chaveiro-platform/test-support,chaveiro-ssh/test-support
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: .github/scripts/prune-rust-toolchains.sh
+      - if: runner.os == 'Linux'
+        run: .github/scripts/apt-install.sh libfontconfig1-dev
+      - id: cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: exp168-${{ matrix.arm }}-${{ matrix.group.id }}
+          cache-workspace-crates: ${{ matrix.arm == 'ws' }}
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: cargo-nextest
+      - name: Marker, the cache state seen by the build
+        run: |
+          echo "exp168 arm=${{ matrix.arm }} cache-hit=${{ steps.cache.outputs.cache-hit }} sha=$GITHUB_SHA"
+          du -sk target 2>/dev/null | cut -f1 | sed 's/^/exp168 target-kib=/' || true
+          git log -1 --format='exp168 head=%H'
+      - name: Build and run the tests
+        run: |
+          set -o pipefail
+          cargo nextest run ${{ matrix.group.packages }} --locked --profile ci --release 2>&1 | tee build.log
+      - name: Mechanism, the crates the build compiled
+        if: always()
+        run: |
+          echo "exp168 compiled-workspace-units=$(grep -c 'Compiling chaveiro' build.log || true)"
+          grep 'Compiling chaveiro' build.log | sed 's/^/exp168 /' || true
+      - name: Test inventory
+        if: always()
+        run: |
+          cargo nextest list ${{ matrix.group.packages }} --locked --release --message-format json > list.json
+          mkdir -p evidence
+          cp build.log list.json evidence/
+          cp target/nextest/ci/junit.xml evidence/ || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: evidence-${{ matrix.arm }}-${{ matrix.os }}-${{ matrix.group.id }}
+          path: evidence
+          retention-days: 14

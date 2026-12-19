@@ -1,0 +1,52 @@
+name: exp168-linux-extraction
+
+# Experiment of #168, option C: what the restored Linux caches hold. Not a required check; the
+# branch is deleted afterwards. Both jobs restore the cache of `main` as ci.yml does (same job
+# id and key, so the same cache key) and never save.
+on:
+  push:
+    branches: [exp/168-linux-extraction]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUSTFLAGS: -D warnings
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: .github/scripts/prune-rust-toolchains.sh
+      - id: cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - run: echo "exp168 cache-hit=${{ steps.cache.outputs.cache-hit }}"
+      - run: .github/scripts/exp168-cache-composition.sh debug
+
+  test-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [window, rest, agent]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: .github/scripts/prune-rust-toolchains.sh
+      - id: cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.group }}
+          save-if: false
+      - run: echo "exp168 cache-hit=${{ steps.cache.outputs.cache-hit }}"
+      - run: .github/scripts/exp168-cache-composition.sh release

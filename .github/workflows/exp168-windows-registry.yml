@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arm: [diag, prefetch, offline, base]
+        arm: [base, prefetch, diag, diag-offline-first, diag-touch-first]
     runs-on: windows-latest
     timeout-minutes: 45
     defaults:
@@ -56,31 +56,47 @@ jobs:
           end=$(date +%s.%N)
           echo "exp168 prefetch-seconds=$(echo "$end - $start" | bc 2>/dev/null || awk "BEGIN{print $end - $start}")"
       - name: Registry work alone and the size of each part
-        if: matrix.arm == 'diag'
+        if: startsWith(matrix.arm, 'diag')
+        env:
+          ARM: ${{ matrix.arm }}
         run: |
           t() { local s e; s=$(date +%s.%N); "$@" > /dev/null 2> "diag-$1.err" || true; e=$(date +%s.%N); awk -v s="$s" -v e="$e" -v n="$*" 'BEGIN{printf "exp168 time %-60s %.2f s\n", n, e - s}'; }
-          t cargo metadata --locked --format-version 1
+          # The first Cargo call of the job is the one that costs; what goes first is the arm.
+          case "$ARM" in
+            diag-offline-first)
+              t cargo metadata --locked --offline --format-version 1 ;;
+            diag-touch-first)
+              # Read every restored registry file once, with no Cargo involved.
+              s=$(date +%s.%N)
+              find ~/.cargo/registry -type f -print0 | xargs -0 cat > /dev/null
+              e=$(date +%s.%N)
+              awk -v s="$s" -v e="$e" 'BEGIN{printf "exp168 time read every file of ~/.cargo/registry %.2f s\n", e - s}' ;;
+            *)
+              # The first call, with Cargo's own log of the index requests.
+              s=$(date +%s.%N)
+              CARGO_LOG=cargo::sources::registry::http_remote=trace cargo metadata --locked --format-version 1 > /dev/null 2> diag-trace.log || true
+              e=$(date +%s.%N)
+              awk -v s="$s" -v e="$e" 'BEGIN{printf "exp168 time first cargo metadata --locked (traced) %.2f s\n", e - s}'
+              echo "exp168 trace-lines=$(wc -l < diag-trace.log) requests=$(grep -c 'GET\|fetch\|http' diag-trace.log || true)" ;;
+          esac
           t cargo metadata --locked --format-version 1
           t cargo metadata --locked --offline --format-version 1
           t cargo fetch --locked
           t cargo fetch --locked --offline
-          echo "exp168 --- the sparse index requests of one metadata run"
-          CARGO_LOG=cargo::sources::registry::http_remote=trace cargo metadata --locked --format-version 1 > /dev/null 2> diag-trace.log || true
-          echo "exp168 trace-lines=$(wc -l < diag-trace.log)"
           echo "exp168 --- size of each part, KiB"
           { du -sk ~/.cargo/registry/* ~/.cargo/registry/index/* ~/.cargo/registry/cache/* ~/.cargo/registry/src/* ~/.cargo/git ~/.cargo/bin target target/release target/release/build 2>/dev/null || true; } | sed 's/^/exp168 du /'
           echo "exp168 index-entries=$(find ~/.cargo/registry/index -type f | wc -l)"
           mkdir -p evidence
           cp diag-*.err diag-trace.log evidence/ 2>/dev/null || true
       - name: Build and run the tests
-        if: matrix.arm != 'diag'
+        if: ${{ !startsWith(matrix.arm, 'diag') }}
         env:
           CARGO_NET_OFFLINE: ${{ matrix.arm == 'offline' && steps.cache.outputs.cache-hit == 'true' && 'true' || 'false' }}
         run: |
           set -o pipefail
           cargo nextest run --workspace --exclude chaveiro-gui --exclude chaveiro-prompt --exclude chaveiro-agent --exclude chaveiro-clipboard --features chaveiro-platform/test-support,chaveiro-ssh/test-support --locked --profile ci --release 2>&1 | tee build.log
       - name: Test inventory
-        if: matrix.arm != 'diag' && always()
+        if: ${{ !startsWith(matrix.arm, 'diag') && always() }}
         run: |
           cargo nextest list --workspace --exclude chaveiro-gui --exclude chaveiro-prompt --exclude chaveiro-agent --exclude chaveiro-clipboard --features chaveiro-platform/test-support,chaveiro-ssh/test-support --locked --release --message-format json > list.json
           mkdir -p evidence

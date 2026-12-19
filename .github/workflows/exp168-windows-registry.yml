@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arm: [base, offline, prefetch, diag]
+        arm: [diag, prefetch, offline, base]
     runs-on: windows-latest
     timeout-minutes: 45
     defaults:
@@ -68,7 +68,7 @@ jobs:
           CARGO_LOG=cargo::sources::registry::http_remote=trace cargo metadata --locked --format-version 1 > /dev/null 2> diag-trace.log || true
           echo "exp168 trace-lines=$(wc -l < diag-trace.log)"
           echo "exp168 --- size of each part, KiB"
-          du -sk ~/.cargo/registry/* ~/.cargo/registry/index/* ~/.cargo/registry/cache/* ~/.cargo/git ~/.cargo/bin target/release/deps target/release/build target/release/.fingerprint 2>/dev/null | sed 's/^/exp168 du /'
+          { du -sk ~/.cargo/registry/* ~/.cargo/registry/index/* ~/.cargo/registry/cache/* ~/.cargo/registry/src/* ~/.cargo/git ~/.cargo/bin target target/release target/release/build 2>/dev/null || true; } | sed 's/^/exp168 du /'
           echo "exp168 index-entries=$(find ~/.cargo/registry/index -type f | wc -l)"
           mkdir -p evidence
           cp diag-*.err diag-trace.log evidence/ 2>/dev/null || true

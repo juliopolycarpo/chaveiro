@@ -1,0 +1,63 @@
+name: exp168-release-saves
+
+# Experiment of #168, option D: release.yml's `build` job with the cache saved (base) and with
+# `save-if: false`, as a pull request would run if only main saved (cand). Not a required
+# check; the branch is deleted afterwards. A sequence is three pushes of the same branch; each
+# sequence has its own key prefix (SEQ below), so no arm restores another sequence's cache and
+# neither arm finds a cache of `main`, the state main is in today.
+# push 1 of sequence s1
+on:
+  push:
+    branches: [exp/168-release-saves]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  SEQ: s1
+
+jobs:
+  build:
+    name: ${{ matrix.arm }} (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [base, cand]
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            binaries: chaveiro chaveiro-agent chaveiro-gui chaveiro-prompt chaveiro-wsl
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            binaries: chaveiro chaveiro-agent chaveiro-gui chaveiro-prompt chaveiro-wsl
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            binaries: chaveiro chaveiro-agent chaveiro-gui chaveiro-prompt
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: .github/scripts/prune-rust-toolchains.sh
+      - if: runner.os == 'Linux'
+        run: .github/scripts/apt-install.sh libfontconfig1-dev
+      - id: cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: exp168-${{ env.SEQ }}-${{ matrix.arm }}-${{ matrix.target }}
+          save-if: ${{ matrix.arm == 'base' }}
+      - run: echo "exp168 arm=${{ matrix.arm }} seq=$SEQ cache-hit=${{ steps.cache.outputs.cache-hit }}"
+      - name: Build
+        env:
+          TARGET: ${{ matrix.target }}
+          BINARIES: ${{ matrix.binaries }}
+        run: |
+          packages=()
+          for binary in $BINARIES; do packages+=(-p "$binary"); done
+          cargo build --release --locked --target "$TARGET" "${packages[@]}"

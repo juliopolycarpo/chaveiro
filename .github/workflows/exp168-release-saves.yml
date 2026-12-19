@@ -5,7 +5,7 @@ name: exp168-release-saves
 # check; the branch is deleted afterwards. A sequence is three pushes of the same branch; each
 # sequence has its own key prefix (SEQ below), so no arm restores another sequence's cache and
 # neither arm finds a cache of `main`, the state main is in today.
-# push 1 of sequence s1
+# push 1 of sequence s2
 on:
   push:
     branches: [exp/168-release-saves]
@@ -16,7 +16,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
-  SEQ: s1
+  SEQ: s2
 
 jobs:
   build:
@@ -25,6 +25,7 @@ jobs:
       fail-fast: false
       matrix:
         arm: [base, cand]
+        target: [x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc, aarch64-apple-darwin]
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04

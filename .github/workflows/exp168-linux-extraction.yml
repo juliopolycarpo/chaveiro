@@ -36,10 +36,9 @@ jobs:
       - run: .github/scripts/exp168-cache-composition.sh debug
       - name: The job's own build, then the units it used
         run: |
-          marker=$(mktemp)
-          sleep 2
-          cargo nextest run --workspace --locked --profile ci --no-run
-          .github/scripts/exp168-cache-live.sh debug "$marker"
+          .github/scripts/exp168-cache-live.sh snapshot debug
+          cargo test --workspace --locked --no-run --message-format json > "$RUNNER_TEMP/messages.json"
+          .github/scripts/exp168-cache-live.sh report debug "$RUNNER_TEMP/messages.json"
 
   test-release:
     runs-on: ubuntu-latest
@@ -72,7 +71,6 @@ jobs:
       - run: .github/scripts/exp168-cache-composition.sh release
       - name: The job's own build, then the units it used
         run: |
-          marker=$(mktemp)
-          sleep 2
-          cargo nextest run ${{ matrix.packages }} --locked --profile ci --release --no-run
-          .github/scripts/exp168-cache-live.sh release "$marker"
+          .github/scripts/exp168-cache-live.sh snapshot release
+          cargo test ${{ matrix.packages }} --locked --release --no-run --message-format json > "$RUNNER_TEMP/messages.json"
+          .github/scripts/exp168-cache-live.sh report release "$RUNNER_TEMP/messages.json"

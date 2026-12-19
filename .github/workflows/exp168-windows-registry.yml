@@ -1,0 +1,95 @@
+name: exp168-windows-registry
+
+# Experiment of #168, option B. Not a required check; the branch is deleted afterwards.
+# Arms are jobs of one run on windows-latest, all restoring the same exact cache of the
+# `rest` release group (the first run of the branch primes it; only `base` saves):
+#   base      the current workflow
+#   offline   CARGO_NET_OFFLINE for the cargo step, only after an exact cache hit
+#   prefetch  `cargo fetch --locked` as a step of its own before the cargo step
+#   diag      no workload: times the registry work of Cargo alone, and the size of each part
+on:
+  push:
+    branches: [exp/168-windows-registry]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUSTFLAGS: -D warnings
+
+jobs:
+  trial:
+    name: ${{ matrix.arm }} (windows-latest, rest)
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [base, offline, prefetch, diag]
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: .github/scripts/prune-rust-toolchains.sh
+      - id: cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: exp168-rest
+          save-if: ${{ matrix.arm == 'base' }}
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: cargo-nextest
+      - name: Marker
+        run: |
+          echo "exp168 arm=${{ matrix.arm }} cache-hit=${{ steps.cache.outputs.cache-hit }}"
+          git log -1 --format='exp168 head=%H'
+      - name: Prefetch, a step of its own
+        if: matrix.arm == 'prefetch'
+        run: |
+          start=$(date +%s.%N)
+          cargo fetch --locked
+          end=$(date +%s.%N)
+          echo "exp168 prefetch-seconds=$(echo "$end - $start" | bc 2>/dev/null || awk "BEGIN{print $end - $start}")"
+      - name: Registry work alone and the size of each part
+        if: matrix.arm == 'diag'
+        run: |
+          t() { local s e; s=$(date +%s.%N); "$@" > /dev/null 2> "diag-$1.err" || true; e=$(date +%s.%N); awk -v s="$s" -v e="$e" -v n="$*" 'BEGIN{printf "exp168 time %-60s %.2f s\n", n, e - s}'; }
+          t cargo metadata --locked --format-version 1
+          t cargo metadata --locked --format-version 1
+          t cargo metadata --locked --offline --format-version 1
+          t cargo fetch --locked
+          t cargo fetch --locked --offline
+          echo "exp168 --- the sparse index requests of one metadata run"
+          CARGO_LOG=cargo::sources::registry::http_remote=trace cargo metadata --locked --format-version 1 > /dev/null 2> diag-trace.log || true
+          echo "exp168 trace-lines=$(wc -l < diag-trace.log)"
+          echo "exp168 --- size of each part, KiB"
+          du -sk ~/.cargo/registry/* ~/.cargo/registry/index/* ~/.cargo/registry/cache/* ~/.cargo/git ~/.cargo/bin target/release/deps target/release/build target/release/.fingerprint 2>/dev/null | sed 's/^/exp168 du /'
+          echo "exp168 index-entries=$(find ~/.cargo/registry/index -type f | wc -l)"
+          mkdir -p evidence
+          cp diag-*.err diag-trace.log evidence/ 2>/dev/null || true
+      - name: Build and run the tests
+        if: matrix.arm != 'diag'
+        env:
+          CARGO_NET_OFFLINE: ${{ matrix.arm == 'offline' && steps.cache.outputs.cache-hit == 'true' && 'true' || 'false' }}
+        run: |
+          set -o pipefail
+          cargo nextest run --workspace --exclude chaveiro-gui --exclude chaveiro-prompt --exclude chaveiro-agent --exclude chaveiro-clipboard --features chaveiro-platform/test-support,chaveiro-ssh/test-support --locked --profile ci --release 2>&1 | tee build.log
+      - name: Test inventory
+        if: matrix.arm != 'diag' && always()
+        run: |
+          cargo nextest list --workspace --exclude chaveiro-gui --exclude chaveiro-prompt --exclude chaveiro-agent --exclude chaveiro-clipboard --features chaveiro-platform/test-support,chaveiro-ssh/test-support --locked --release --message-format json > list.json
+          mkdir -p evidence
+          cp build.log list.json evidence/
+          cp target/nextest/ci/junit.xml evidence/ || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: evidence-${{ matrix.arm }}
+          path: evidence
+          retention-days: 14
+          if-no-files-found: ignore

@@ -24,7 +24,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        arm: [base, ws]
+        arm: [ws, base]
         group:
           - id: agent
             packages: -p chaveiro-agent -p chaveiro-clipboard --features chaveiro-clipboard/fake
@@ -62,8 +62,10 @@ jobs:
       - name: Mechanism, the crates the build compiled
         if: always()
         run: |
-          echo "exp168 compiled-workspace-units=$(grep -c 'Compiling chaveiro' build.log || true)"
-          grep 'Compiling chaveiro' build.log | sed 's/^/exp168 /' || true
+          # The log has colour codes between `Compiling` and the name; strip them first.
+          sed 's/\x1b\[[0-9;]*m//g' build.log > build-plain.log
+          echo "exp168 compiled-workspace-units=$(grep -c 'Compiling chaveiro' build-plain.log || true)"
+          grep 'Compiling chaveiro' build-plain.log | sed 's/^ */exp168 /' || true
       - name: Test inventory
         if: always()
         run: |

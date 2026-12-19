@@ -11,6 +11,8 @@ cargo_home="${CARGO_HOME:-$HOME/.cargo}"
 kib() { du -sk "$@" 2> /dev/null | awk '{s += $1} END {print s + 0}'; }
 
 echo "exp168 total-restored-kib=$(kib "$cargo_home/registry" "$cargo_home/git" "$cargo_home/bin" target)"
+echo "exp168 --- target, two levels, KiB"
+du -k --max-depth=2 target 2> /dev/null | sort -n -r | head -20 | sed 's/^/exp168 du /'
 for part in \
   "registry-index:$cargo_home/registry/index" \
   "registry-cache:$cargo_home/registry/cache" \
@@ -39,7 +41,7 @@ done
 
 echo "exp168 --- target/$profile/deps by extension, KiB"
 find "target/$profile/deps" -type f -printf '%s %f\n' 2> /dev/null \
-  | awk '{n = split($2, p, "."); e = (n > 1) ? p[n] : "(none)"; s[e] += $1; c[e]++} END {for (e in s) printf "exp168 ext=%-8s files=%5d kib=%8d\n", e, c[e], s[e] / 1024}' | sort -t= -k4 -n -r
+  | awk '{n = split($2, p, "."); e = (n > 1) ? p[n] : "(none)"; s[e] += $1; c[e]++} END {for (e in s) printf "%8d exp168 ext=%-8s files=%5d kib=%8d\n", s[e] / 1024, e, c[e], s[e] / 1024}' | sort -n -r | cut -c10-
 echo "exp168 --- the 12 largest files under target/$profile/deps, KiB"
 find "target/$profile/deps" -type f -printf '%s %f\n' 2> /dev/null | sort -n -r | head -12 | awk '{printf "exp168 big kib=%8d %s\n", $1 / 1024, $2}'
 echo "exp168 --- debug sections in the largest rlibs"

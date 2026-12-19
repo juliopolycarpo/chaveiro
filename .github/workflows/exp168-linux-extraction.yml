@@ -24,12 +24,22 @@ jobs:
         with:
           persist-credentials: false
       - run: .github/scripts/prune-rust-toolchains.sh
+      - run: .github/scripts/apt-install.sh libfontconfig1-dev
       - id: cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: false
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: cargo-nextest
       - run: echo "exp168 cache-hit=${{ steps.cache.outputs.cache-hit }}"
       - run: .github/scripts/exp168-cache-composition.sh debug
+      - name: The job's own build, then the units it used
+        run: |
+          marker=$(mktemp)
+          sleep 2
+          cargo nextest run --workspace --locked --profile ci --no-run
+          .github/scripts/exp168-cache-live.sh debug "$marker"
 
   test-release:
     runs-on: ubuntu-latest
@@ -37,16 +47,32 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [window, rest, agent]
+        include:
+          - group: window
+            packages: -p chaveiro-gui -p chaveiro-prompt
+          - group: rest
+            packages: --workspace --exclude chaveiro-gui --exclude chaveiro-prompt --exclude chaveiro-agent --exclude chaveiro-clipboard --features chaveiro-platform/test-support,chaveiro-ssh/test-support
+          - group: agent
+            packages: -p chaveiro-agent -p chaveiro-clipboard --features chaveiro-clipboard/fake
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: .github/scripts/prune-rust-toolchains.sh
+      - run: .github/scripts/apt-install.sh libfontconfig1-dev
       - id: cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.group }}
           save-if: false
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: cargo-nextest
       - run: echo "exp168 cache-hit=${{ steps.cache.outputs.cache-hit }}"
       - run: .github/scripts/exp168-cache-composition.sh release
+      - name: The job's own build, then the units it used
+        run: |
+          marker=$(mktemp)
+          sleep 2
+          cargo nextest run ${{ matrix.packages }} --locked --profile ci --release --no-run
+          .github/scripts/exp168-cache-live.sh release "$marker"
